@@ -11,7 +11,7 @@ pub struct Sales { pub schema: str = "", pub table: str = "", pub day: str = "",
 /// Asks for every column there is.
 pub fn columns_sql(kind: bloodql.db.Kind) -> str {
     match kind {
-        .Sqlite => "select '', m.name, p.name, p.type from sqlite_master m, pragma_table_info(m.name) p where m.type = 'table' and m.name not like 'sqlite_%'"
+        .Sqlite => "select '', m.name, p.name, p.type from sqlite_master m, pragma_table_info(m.name) p where m.type = 'table' and m.name not like 'sqlite_%' and m.name not like '^_cf^_%' escape '^'"
         .MySql => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema = database() order by table_name, ordinal_position"
         .ClickHouse => "select database, table, name, type from system.columns where database = currentDatabase() order by table, position"
         _ => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema') order by table_schema, table_name, ordinal_position"
@@ -105,7 +105,8 @@ priv fn ago(kind: bloodql.db.Kind, from: str, days: u64) -> str {
     }
 }
 
-pub fn health(kind: bloodql.db.Kind) -> str {
+pub fn health(kind: bloodql.db.Kind, cloud: bool = false) -> str {
+    if cloud { return HEALTH_D1.clone() }
     match kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), _ => HEALTH_POSTGRES.clone() }
 }
 
@@ -281,6 +282,17 @@ table "Running now" width 12 height 200 {
 }
 "##
 
+priv const HEALTH_D1: str = r##"number "Tables" {
+  sql select count(*) from sqlite_schema where type = 'table' and name not like 'sqlite^_%' escape '^' and name not like '^_cf^_%' escape '^'
+}
+number "Indexes" {
+  sql select count(*) from sqlite_schema where type = 'index' and name not like 'sqlite^_%' escape '^' and name not like '^_cf^_%' escape '^' and tbl_name not like '^_cf^_%' escape '^'
+}
+table "Foreign key problems" width 12 height 170 {
+  sql select * from pragma_foreign_key_check
+}
+"##
+
 const HEALTH_SQLITE: str = r##"number "Size" format bytes {
   sql select page_count * page_size from pragma_page_count(), pragma_page_size()
 }
@@ -291,7 +303,7 @@ number "Tables" {
   sql select count(*) from sqlite_master where type = 'table' and name not like 'sqlite_%'
 }
 number "Indexes" {
-  sql select count(*) from sqlite_master where type = 'index'
+  sql select count(*) from sqlite_master where type = 'index' and name not like 'sqlite^_%' escape '^'
 }
 
 bar "Largest tables and indexes" width 12 height 320 sideways yes format bytes {

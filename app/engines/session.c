@@ -364,6 +364,16 @@ static uint64_t now_micros(void) {
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
+// As if nothing had gone wrong yet.
+void result_forget(Result *r) {
+    free(r->error);
+    free(r->code);
+    free(r->hint);
+    r->error = r->code = r->hint = NULL;
+    r->status = BQL_OK;
+    r->position = 0;
+}
+
 void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
 
 void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
@@ -535,7 +545,7 @@ bool session_open(Session *s, Result *r) {
     return ok;
 }
 
-static uint32_t engine_number(const Engine *e) { return e == &sqlite_engine ? 1 : e == &mysql_engine ? 3 : e == &clickhouse_engine ? 4 : 0; }
+static uint32_t engine_number(const Engine *e) { return e->speaks == 's' ? 1 : e->speaks == 'm' ? 3 : e->speaks == 'c' ? 4 : 0; }
 
 // Seconds that go on while the computer sleeps.
 static int64_t seconds_awake_or_not(void) {
@@ -732,7 +742,7 @@ int32_t bql_wake_fd(void) {
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -1466,19 +1476,25 @@ int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t
     return t ? give(t, strlen(t), out, room) : 0;
 }
 
+const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *len) {
+    size_t at = (size_t)row * r->columns + column;
+    const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
+    for (size_t skip = at % STEP;; skip--) {
+        uint64_t size = 0;
+        for (int shift = 0;; shift += 7) {
+            size |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        if (skip == 0) { *len = size ? (size_t)size - 1 : 0; return size ? (const char *)p : NULL; }
+        if (size) p += size - 1;
+    }
+}
+
 // Returns -1 for null.
 int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (row >= r->rows || column >= r->columns) return -1;
-    size_t at = (size_t)row * r->columns + column;
-    const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
-    for (size_t skip = at % STEP;; skip--) {
-        uint64_t len = 0;
-        for (int shift = 0;; shift += 7) {
-            len |= (uint64_t)(*p & 127) << shift;
-            if (*p++ < 128) break;
-        }
-        if (skip == 0) return len == 0 ? -1 : give((const char *)p, (size_t)len - 1, out, room);
-        if (len) p += len - 1;
-    }
+    size_t len;
+    const char *text = result_cell(r, row, column, &len);
+    return text ? give(text, len, out, room) : -1;
 }

@@ -5729,10 +5729,13 @@ def backing(display, mouse, system, env):
         key("Return")
         there = "select count(*) from pg_stat_user_tables"
         until(lambda: psql("select count(*) from pg_database where datname = 'window_back'") == "1")
-        until(lambda: psql(there, "window_back") == "2" and psql("select count(*) from pg_stat_activity where datname = 'window_back' and state <> 'idle'") == "0")
-        time.sleep(1)
+        until(lambda: psql(there, "window_back") == "2")
         same = "select (select count(*) from wide), (select sum(nr) from visits), (select count(*) from pg_indexes where schemaname = 'public')"
-        got, want = psql(same, "window_back"), psql(same, "window_backing")
+        want = psql(same, "window_backing")
+        # Between two steps of a restore nothing runs for a moment, so only the rows and indexes tell that it is over.
+        until(lambda: psql(same, "window_back") == want)
+        time.sleep(1)
+        got = psql(same, "window_back")
         picture("backing-restored")
         # Its card opens it, as a connection of its own.
         mouse.click(1127, 824)
@@ -8371,6 +8374,67 @@ case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; the
         h.close()
 
 
+def a_database_goes(display, mouse, system, env):
+    """The sizes are read over and over while databases come and go, by an agent and in the window."""
+    h = Hands(display, mouse, "window_going_test")
+    gone, busy = ("window_going_one_test", "window_going_two_test"), []
+    over = threading.Event()
+
+    def churn(name):
+        while not over.is_set():
+            h.lab.psql("pg19", "-q", input=f"create database {name};\ndrop database {name};\n" * 10, database="postgres")
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 500) g")
+        with open(os.path.join(h.home, "connections.toml"), "a") as f:
+            f.write('agents = "read"\n')
+        busy = [threading.Thread(target=churn, args=(name,)) for name in gone]
+        for one in busy:
+            one.start()
+        ask = subprocess.Popen([APP, "mcp"], env=display.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        refused, answers = [], 0
+        for n in range(150):
+            ask.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "get_sizes", "arguments": {"connection": "Hands"}}}) + "\n")
+            ask.stdin.flush()
+            told = json.loads(ask.stdout.readline())["result"]["content"][0]["text"]
+            answers += "notes" in told
+            if "notes" not in told:
+                refused.append(told)
+        ask.stdin.close()
+        ask.wait()
+        confirm("SPACE-06", "An agent gets the sizes 150 times while databases come and go", answers == 150, f"{len(refused)} refused, {refused[:1]}")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            h.press("Server")
+            h.press("Space")
+            h.sees("notes")
+            bad, looked = [], 0
+            for n in range(60):
+                if n == 50:
+                    over.set()
+                    for one in busy:
+                        one.join()
+                    h.lab.psql("pg19", "-qc", f"create database {gone[0]}", "-c", f"update pg_database set datconnlimit = -2 where datname = '{gone[0]}'", database="postgres")
+                looked += bool(h.press("Refresh"))
+                time.sleep(0.1)
+                words = h.words()
+                if "does not exist" in words:
+                    bad.append(words[-200:])
+                    break
+            confirm("SPACE-06", "The page shows the sizes 60 times while databases come and go, and with one that is half deleted", not bad and looked == 60 and h.sees("notes") and run.alive(), f"{len(bad)} refused, {bad[:1]}")
+    finally:
+        over.set()
+        for one in busy:
+            one.join()
+        for name in gone:
+            h.lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+        h.end()
+        h.close()
+
+
 def place_kept(display, mouse, system, env):
     """Rows far down a long table are changed, deleted and saved, and the person stays where they were."""
     h = Hands(display, mouse, "window_place_test")
@@ -9089,6 +9153,99 @@ def index_left(display, mouse, system, env):
                 confirm("INDEX-01", "It is built anew" if again else "It is deleted", done and "Review" not in h.words() and run.alive(), (state(), h.words()[-300:]))
             h.end()
     finally:
+        h.close()
+
+
+def cloud_window(display, mouse, system, env):
+    """Cloudflare D1 as a person uses it, with a pretend server that behaves like the real one."""
+    import socket
+
+    with socket.socket() as one:
+        one.bind(("127.0.0.1", 0))
+        port = one.getsockname()[1]
+    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pretend_d1.py"), str(port), os.path.join(display.folder, "cloud.db")], stdout=subprocess.DEVNULL)
+    try:
+        time.sleep(0.5)
+        cloud_walk(display, mouse, "CF-12", "acct_1", "main", f"http://127.0.0.1:{port}", "printf d1-test-token")
+    finally:
+        server.terminate()
+
+
+def cloud_walk(display, mouse, scenario, account, database, server, token):
+    """Rows, an edit, a new row, a deleted one and a query, on whatever answers like Cloudflare. `token` is a command that says it."""
+    import urllib.request
+
+    h = Hands(display, mouse, "")
+    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && {token}\nexit 0\n')
+    word = subprocess.run(["sh", "-c", token], capture_output=True, text=True).stdout.strip()
+
+    def ask(*statements):
+        body = json.dumps({"batch": [{"sql": one, "params": []} for one in statements]}).encode()
+        request = urllib.request.Request(f"{server}/client/v4/accounts/{account}/d1/database/{database}/raw", body, {"Authorization": f"Bearer {word}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=30) as said:
+            rows = json.loads(said.read())["result"][-1]["results"]["rows"]
+        return rows[0][0] if rows else None
+
+    tidy = ["drop table if exists bql_jars", "drop table if exists bql_shelves", "drop table if exists bql_log"]
+    ask(*tidy)
+    ask("create table bql_shelves (id integer primary key, name text not null)",
+        "create table bql_jars (id integer primary key, shelf integer references bql_shelves (id), label text, price real)",
+        "create table bql_log (what text)",
+        "create trigger bql_noted after update on bql_jars begin insert into bql_log values (old.label), (new.label); end",
+        "insert into bql_shelves values (1, 'top')",
+        "insert into bql_jars select 9007199254740992 + value, 1, 'jar ' || value, value / 4.0 from json_each('[" + ",".join(map(str, range(300))) + "]')")
+    h.engine = "d1" if scenario == "CF-12" else "d1-real"
+    where = "" if server == "https://api.cloudflare.com" else f'host = "127.0.0.1"\nport = "{server.rsplit(":", 1)[1]}"\nencryption = "off"\n'
+    with open(os.path.join(h.home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "cloud"\nname = "Hands"\nengine = "sqlite"\naccount = "{account}"\ndatabase = "{database}"\n{where}label = "local"\nchanges = "ask"\n')
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("bql_jars", 12)
+            h.press("bql_jars")
+            came = h.sees("| jar 1 |", 12)
+            h.look("rows")
+            words = h.words()
+            confirm(scenario, "Tables and rows are there, with every key exact", came and "9007199254740993" in words and "9007199254740992" in words, words[:500])
+            confirm(scenario, "Nothing of Cloudflare itself is listed, and no page about a server", "_cf_" not in words and not any(n["role"] == "button" and n["name"] == "Server" for n in h.tree()), words[:500])
+            cell = next((n for n in h.tree() if n["name"] == "jar 1"), None)
+            confirm(scenario, "The cell can be found", cell is not None, words[:300])
+            h.type_at(cell["box"][0] + 20, cell["box"][1] + 8, "plum")
+            h.press("Review")
+            time.sleep(0.4)
+            h.look("review")
+            h.press("Save", True)
+            saved = h.until(lambda: ask("select label from bql_jars where id = 9007199254740993") == "plum", 12)
+            h.until(lambda: "Review" not in h.words(), 6)
+            h.look("saved")
+            alone = ask("select count(*) from bql_jars where label = 'plum'") == 1 and ask("select count(*) from bql_log") == 2
+            confirm(scenario, "An edit of a row with a very large key and a trigger is saved", saved and alone and "Review" not in h.words(), h.words()[-400:])
+            h.press("Structure")
+            confirm(scenario, "The structure says that no index helps the link", h.sees("No index starts with shelf", 12), h.words()[-500:])
+            h.look("structure")
+            # Somebody else changes a table that this window knows from before.
+            ask("alter table bql_shelves rename column name to title", "alter table bql_shelves add column height real", "update bql_shelves set height = 41.5")
+            h.press("bql_shelves")
+            h.press("Rows")
+            confirm("CF-14" if scenario == "CF-12" else scenario, "A table that somebody else changed opens with its new columns", h.sees("41.5", 12) and "height" in h.words() and "title" in h.words(), h.words()[-500:])
+            h.look("changed")
+            h.press("Schema")
+            drawn = h.until(lambda: any(n["name"].startswith("bql_jars") and n["box"][0] > 300 for n in h.tree()), 12)
+            time.sleep(0.6)
+            h.look("schema")
+            confirm(scenario, "The diagram draws the tables", drawn and "not authorized" not in h.words(), h.words()[-500:])
+            h.press("Boards")
+            h.sees("Database health", 6)
+            h.press("Database health")
+            told = h.sees("Tables", 12)
+            time.sleep(2.0)
+            h.look("health")
+            confirm(scenario, "The board about its health has an answer everywhere", told and not any(bad in h.words() for bad in ("not authorized", "SQLITE_", "no such")), h.words()[-700:])
+            confirm(scenario, "The window is still there", run.alive(), None)
+    finally:
+        ask(*tidy)
         h.close()
 
 
@@ -11809,6 +11966,7 @@ def main():
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),
+        (None, a_database_goes),
         (None, save_lost),
         (None, save_conflict),
         (None, cell_left),
@@ -11824,6 +11982,7 @@ def main():
         (None, rested_mysql),
         (None, rested_sqlite),
         (None, changes_partly),
+        (None, cloud_window),
         (None, file_shared),
         (None, file_cut),
         (None, file_huge),

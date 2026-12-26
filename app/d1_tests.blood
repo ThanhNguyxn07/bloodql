@@ -1,0 +1,832 @@
+/// Cloudflare D1 uses SQLite syntax over the Cloudflare HTTP API.
+/// These tests run against a local Python HTTP/1.1 mock enforcing workerd's SQLite policy.
+namespace bloodql
+
+priv fn mock_connection(dir: str, db_id: str) -> bloodql.connection.Connection needs { std.sys.Fs } {
+    bloodql.connection.Connection {
+        id: "d1-$db_id"
+        name: "Mock D1"
+        kind: .Sqlite
+        account: "acct_1"
+        database: db_id.clone()
+        host: "127.0.0.1"
+        port: "8787"
+        tls: .Off
+        proxy_command: "python3 tools/pretend_d1.py {port} '$dir/d1.db'"
+        password_from: "printf d1-test-token"
+        access: .Ask
+        agents: .Ask
+    }
+}
+
+priv fn open_d1(dir: str, db_id: str, token: str = "d1-test-token") -> u64 needs { bloodql.db.Engines, std.sys.Fs } {
+    let c = mock_connection(dir, db_id)
+    c.password_from = ""
+    c.open(token)
+}
+
+priv fn exec_one(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(s, 1, mode, 1000, list)
+    bloodql.db.wait_for(s, 1, 15_000)
+}
+
+test "CF-01 Links and the form of Cloudflare D1" {
+    let .Some((c, token)) = bloodql.connection.from_link("d1://account_123/database-456") else { assert false; return }
+    assert c.is_d1() && !c.is_file() && c.account == "account_123" && c.database == "database-456" && token == ""
+    assert c.link() == "d1://account_123/database-456"
+    assert c.label == .Production && c.access == .ReadOnly && c.copies == .Ask
+
+    // Trailing slash and custom host normalization.
+    let .Some((slash, _)) = bloodql.connection.from_link("d1://acct_1/db_2/?host=api.cloudflare.com") else { assert false; return }
+    assert slash.account == "acct_1" && slash.database == "db_2" && slash.host == ""
+
+    // Cloudflare REST URL shapes (base and /raw) plus strict rejection of encoded slashes or extra segments.
+    let .Some((rest, _)) = bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db2/raw") else { assert false; return }
+    assert rest.is_d1() && rest.account == "a1" && rest.database == "db2" && rest.host == "" && rest.link() == "d1://a1/db2"
+    assert bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db%2Fextra") is .None
+    assert bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db2/extra/path") is .None
+    assert bloodql.connection.from_link("d1://account/a%2Fb") is .None
+    assert bloodql.connection.from_link("d1:///database") is .None
+    assert bloodql.connection.from_link("d1://account/") is .None
+    assert bloodql.connection.from_link("d1://account/db?token=secret") is .None
+
+    // Token extracted from user:token@ is never serialized back into copied links.
+    let .Some((with_tok, tok)) = bloodql.connection.from_link("d1://ignored:my-secret-tok@acct/db") else { assert false; return }
+    assert tok == "my-secret-tok" && !std.text.contains(with_tok.link(), "my-secret-tok")
+
+    // All TLS modes (including verify-ca without CA path) round-trip through link() -> from_link().
+    for mode in [bloodql.connection.Tls.Off, .Required, .CheckCertificate, .Full] {
+        let d = c.clone()
+        d.tls = mode
+        let link = d.link()
+        let .Some((back, _)) = bloodql.connection.from_link(link) else { assert false; return }
+        assert back.tls == mode && back.account == d.account && back.database == d.database
+    }
+
+    // Separate from local SQLite files and safe when imported from .env.
+    let local = bloodql.connection.from_file("/tmp/shop.db")
+    assert local.is_file() && !local.is_d1() && !local.same_file(c) && !local.is_far()
+    let env = bloodql.others.from_env("D1_URL=d1://acct_prod/db_prod\n", "app")
+    assert env.len() == 1 && env[0].c.is_d1() && env[0].c.label == .Production && env[0].c.access == .ReadOnly
+
+    // Form leads_away: a person who edits it keeps the token, and an agent that sends it elsewhere does not.
+    let st = State { folder: "", connections: [c.clone()] }
+    let person = Form { c: c.clone(), saved: .Some(0), d1: true, theirs: false }
+    person.c.database = "other-db"
+    assert !leads_away(st, person)
+    let agent = Form { c: person.c.clone(), saved: .Some(0), d1: true, theirs: true }
+    assert leads_away(st, agent)
+
+    // Switching SQLite -> Another computer (SSH) -> Cloudflare D1 clears stale SSH route.
+    let fresh = Form { c: bloodql.connection.Connection { kind: .Sqlite, tls: .Off } }
+    choose(mut fresh, .SqlitePlace, 1)
+    assert fresh.goes() == .Ssh
+    choose(mut fresh, .SqlitePlace, 2)
+    assert fresh.cloud() && fresh.goes() == .Straight && fresh.c.ssh == ""
+    fresh.c.account = "acct_1"
+    fresh.c.database = "db_1"
+    assert ready(mut fresh)
+    assert !has_transactions(fresh.c) && fresh.c.lasting() && fresh.c.secret() == "API token"
+
+    // A saved file can move to another computer and back, but it does not become a database of Cloudflare.
+    let kept = Form { c: local.clone(), saved: .Some(0) }
+    choose(mut kept, .SqlitePlace, 1)
+    assert kept.goes() == .Ssh && kept.c.file == "/tmp/shop.db"
+    choose(mut kept, .SqlitePlace, 2)
+    assert !kept.cloud() && kept.c.file == "/tmp/shop.db"
+    choose(mut kept, .SqlitePlace, 0)
+    assert kept.goes() == .Straight && kept.c.file == "/tmp/shop.db"
+}
+
+test "CF-02 Reading from Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf02")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Chunked transfer with a >300-byte trailer and keep-alive reuse across queries.
+        let s = open_d1(dir, "chunked")
+        defer { bloodql.db.Engines.close(s) }
+        for (sql, want) in [
+            ("SELECT 40 + 2", "42"),
+            ("VALUES (99)", "99"),
+            ("WITH t AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'z') FROM t", "zbc"),
+            ("PRAGMA foreign_keys", "1"),
+            ("PRAGMA table_list", "ANY"),
+            ("EXPLAIN QUERY PLAN SELECT 1", "ANY"),
+        ] {
+            let r = exec_one(s, .Read, [bloodql.db.Statement.of(sql)])
+            assert "$sql -> ${r.status} ${r.failure.message}" == "$sql -> Status.Ok " && r.rows >= 1
+            let got = bloodql.db.cell(r.handle, 0, 0) ?? ""
+            bloodql.db.Engines.free(r.handle)
+            if want != "ANY" { assert got == want }
+        }
+
+        // Write in read-only mode (DML, DDL, or setting pragma) returns code "reading" so writing.blood triggers confirmation.
+        for bad_sql in ["CREATE TABLE nope (id INTEGER)", "PRAGMA foreign_keys = 0", "PRAGMA foreign_keys(0)"] {
+            let denied = exec_one(s, .Read, [bloodql.db.Statement.of(bad_sql)])
+            assert denied.status == .Error && denied.failure.code == "reading"
+            bloodql.db.Engines.free(denied.handle)
+        }
+
+        // Multi-statement text in a single Statement and named params are rejected with code "" (never falsely triggering write prompts).
+        let multi_r = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT 1; SELECT 2")])
+        assert multi_r.status == .Error && multi_r.failure.code == ""
+        bloodql.db.Engines.free(multi_r.handle)
+        let cast_like = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT id::text FROM users")])
+        assert cast_like.status == .Error && cast_like.failure.code == ""
+        bloodql.db.Engines.free(cast_like.handle)
+        let multi_w = exec_one(s, .Plain, [bloodql.db.Statement.of("CREATE TABLE a (id INT); CREATE TABLE b (id INT)")])
+        assert multi_w.status == .Error && multi_w.failure.code == ""
+        bloodql.db.Engines.free(multi_w.handle)
+    }
+}
+
+test "CF-03 Values and limits of Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf03")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        // Multi-statement .Plain setup + multi-statement .Read (Run All with BQL_EACH).
+        let setup = exec_one(s, .Plain, [
+            bloodql.db.Statement.of("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, raw BLOB)"),
+            bloodql.db.Statement.of("INSERT INTO items VALUES (1, 'first', unhex('deadbeef'))"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        assert bloodql.db.run_each(s, 10, .Read, 100, [bloodql.db.Statement.of("SELECT 11"), bloodql.db.Statement.of("SELECT 22")])
+        let first = bloodql.db.wait_for(s, 10, 15_000)
+        assert first.status == .Ok && first.more && (bloodql.db.cell(first.handle, 0, 0) ?? "") == "11"
+        bloodql.db.Engines.free(first.handle)
+        let second = bloodql.db.wait_for(s, 10, 15_000)
+        assert second.status == .Ok && !second.more && (bloodql.db.cell(second.handle, 0, 0) ?? "") == "22"
+        bloodql.db.Engines.free(second.handle)
+
+        // @numN binding + 64-bit integer precision (> 2^53 - 1) must survive V8 JSON.parse without rounding.
+        let big = "9007199254740993"
+        let ins = exec_one(s, .Whole, [bloodql.db.Statement { sql: "INSERT INTO items VALUES (@num1, 'snowflake', NULL)", values: [.Some(big.clone())], expected: .Some(1) }])
+        assert ins.status == .Ok
+        bloodql.db.Engines.free(ins.handle)
+        let check = exec_one(s, .Read, [bloodql.db.Statement { sql: "SELECT cast(id as text), typeof(id) FROM items WHERE id = @num1", values: [.Some(big.clone())] }])
+        assert check.status == .Ok && check.rows == 1
+        assert (bloodql.db.cell(check.handle, 0, 0) ?? "") == big && (bloodql.db.cell(check.handle, 0, 1) ?? "") == "integer"
+        bloodql.db.Engines.free(check.handle)
+
+        // BLOB column decodes as x'...' and sets type "blob".
+        let blob = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT raw FROM items WHERE id = 1")])
+        assert blob.status == .Ok && blob.rows == 1 && blob.columns.len() == 1
+        assert blob.columns[0].kind == "blob" && (bloodql.db.cell(blob.handle, 0, 0) ?? "") == "x'deadbeef'"
+        bloodql.db.Engines.free(blob.handle)
+
+        // > 100 parameters and > 100 KB SQL rejected client-side with D1 limit message.
+        let many: Vec<Option<str>> = []
+        for _i in 0..101 { many.push(.Some("1")) }
+        let over = exec_one(s, .Read, [bloodql.db.Statement { sql: "SELECT 1", values: move many }])
+        assert over.status == .Error && std.text.contains(over.failure.message, "100 values")
+        bloodql.db.Engines.free(over.handle)
+        let huge = "SELECT '"
+        for _i in 0..1001 { huge.push("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789") }
+        huge.push("'")
+        let big_sql = exec_one(s, .Read, [bloodql.db.Statement.of(huge)])
+        assert big_sql.status == .Error && std.text.contains(big_sql.failure.message, "100,000 bytes")
+        bloodql.db.Engines.free(big_sql.handle)
+    }
+}
+
+test "CF-04 Changes to Cloudflare D1 happen together or not at all" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf04")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        for db_id in ["main", "err500"] {
+            let s = open_d1(dir, db_id)
+            defer { bloodql.db.Engines.close(s) }
+            let mk = exec_one(s, .Whole, [
+                bloodql.db.Statement.of("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)"),
+                bloodql.db.Statement.of("DELETE FROM notes"),
+                bloodql.db.Statement.of("INSERT INTO notes VALUES (1, 'orig')"),
+            ])
+            assert mk.status == .Ok
+            bloodql.db.Engines.free(mk.handle)
+
+            // Edit 0 succeeds, edit 1 expects 1 row but touches 0 -> rolls back BOTH and reports failed_at == 1.
+            let bad = exec_one(s, .Whole, [
+                bloodql.db.Statement { sql: "UPDATE notes SET body = 'changed' WHERE id = 1", expected: .Some(1) },
+                bloodql.db.Statement { sql: "UPDATE notes SET body = 'ghost' WHERE id = 999", expected: .Some(1) },
+            ])
+            assert bad.status == .Error && bad.failure.code == "conflict" && bad.failure.statement == 1
+            bloodql.db.Engines.free(bad.handle)
+
+            // Verify edit 0 was rolled back atomically.
+            let after = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT body FROM notes WHERE id = 1")])
+            assert after.status == .Ok && (bloodql.db.cell(after.handle, 0, 0) ?? "") == "orig"
+            bloodql.db.Engines.free(after.handle)
+
+            // Open transactions (.Hand) are refused with actionable guidance.
+            let hand = exec_one(s, .Hand, [bloodql.db.Statement.of("BEGIN")])
+            assert hand.status == .Error && std.text.contains(hand.failure.message, "Commit by hand")
+            bloodql.db.Engines.free(hand.handle)
+        }
+    }
+}
+
+test "CF-05 Changing a table of Cloudflare D1 that needs a new one" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf05")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        let setup = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"),
+            bloodql.db.Statement.of("CREATE INDEX idx_authors_name ON authors (name)"),
+            bloodql.db.Statement.of("CREATE TABLE audit (author_id INTEGER)"),
+            bloodql.db.Statement.of("CREATE TRIGGER trg_authors_ins AFTER INSERT ON authors BEGIN INSERT INTO audit VALUES (CASE WHEN NEW.id > 0 THEN NEW.id ELSE 0 END); END"),
+            bloodql.db.Statement.of("CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id))"),
+            bloodql.db.Statement.of("INSERT INTO authors (name) VALUES ('Ada'), ('Grace')"),
+            bloodql.db.Statement.of("DELETE FROM authors WHERE id = 2"),
+            bloodql.db.Statement.of("INSERT INTO books VALUES (10, 1)"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        // Valid rebuild adding a generated column on a parent table referenced by FK + AUTOINCREMENT + index + trigger.
+        let reb = exec_one(s, .Rebuild, [bloodql.db.Statement {
+            sql: "CREATE TABLE authors_new (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, upper_name TEXT GENERATED ALWAYS AS (upper(name)) STORED)"
+            values: [.Some("authors"), .Some("authors_new")]
+        }])
+        assert reb.status == .Ok
+        bloodql.db.Engines.free(reb.handle)
+
+        // Verify generated column populated, index + trigger kept, and sqlite_sequence preserved (>= 2).
+        let row = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT upper_name, (SELECT seq FROM sqlite_sequence WHERE name = 'authors'), (SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_authors_name'), (SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'trg_authors_ins') FROM authors WHERE id = 1")])
+        assert row.status == .Ok && (bloodql.db.cell(row.handle, 0, 0) ?? "") == "ADA"
+        assert (bloodql.db.cell(row.handle, 0, 1) ?? "") == "2"
+        assert (bloodql.db.cell(row.handle, 0, 2) ?? "") == "1"
+        assert (bloodql.db.cell(row.handle, 0, 3) ?? "") == "1"
+        bloodql.db.Engines.free(row.handle)
+
+        // Schema Compare Apply style batch: DROP INDEX before rebuild must NOT resurrect the dropped index.
+        let drop_reb = exec_one(s, .Rebuild, [
+            bloodql.db.Statement.of("DROP INDEX IF EXISTS \"idx_authors_name\""),
+            bloodql.db.Statement {
+                sql: "CREATE TABLE authors_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"
+                values: [.Some("authors"), .Some("authors_v2")]
+            },
+        ])
+        assert drop_reb.status == .Ok
+        bloodql.db.Engines.free(drop_reb.handle)
+        let idx_gone = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_authors_name'")])
+        assert idx_gone.status == .Ok && (bloodql.db.cell(idx_gone.handle, 0, 0) ?? "") == "0"
+        bloodql.db.Engines.free(idx_gone.handle)
+
+        // Rows that go away with the ones they point to would go away with the old table as well.
+        let deep = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table shelves (id integer primary key, name text)"),
+            bloodql.db.Statement.of("create table jars (id integer primary key, shelf integer references shelves (id) on delete cascade)"),
+            bloodql.db.Statement.of("insert into shelves values (1, 'top')"),
+            bloodql.db.Statement.of("insert into jars values (1, 1), (2, 1)"),
+        ])
+        assert "${deep.status} ${deep.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(deep.handle)
+        let before = trips(dir)
+        let never = exec_one(s, .Rebuild, [bloodql.db.Statement { sql: "create table shelves_new (id integer primary key, name text not null)", values: [.Some("shelves"), .Some("shelves_new")] }])
+        assert never.status == .Error && std.text.contains(never.failure.message, "delete rules")
+        bloodql.db.Engines.free(never.handle)
+        // It only looked, and the rows are all there.
+        assert trips(dir) - before <= 2
+        assert first_cell(s, "select count(*) from jars") == "2"
+
+        // Invalid rebuild that leaves a broken foreign key rolls back cleanly and explains why.
+        let bad = exec_one(s, .Rebuild, [
+            bloodql.db.Statement.of("DELETE FROM authors WHERE id = 1"),
+        ])
+        assert bad.status == .Error && std.text.contains(bad.failure.message, "no longer point at anything")
+        bloodql.db.Engines.free(bad.handle)
+        let kept = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM authors")])
+        assert kept.status == .Ok && (bloodql.db.cell(kept.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(kept.handle)
+    }
+}
+
+test "CF-06 Files and copies into Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf06")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        let setup = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, note TEXT, raw BLOB, score REAL)"),
+            bloodql.db.Statement.of("INSERT INTO users VALUES (1, 'ada@example.com', 'old', unhex('aa'), 1.5)"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        // 1. THERE_PUT updating row 1 with omitted NOT NULL column `email`, then inserting a new row 2 (fresh == 1).
+        let upd_csv = "$dir/update.csv"
+        std.sys.Fs.write_atomic(upd_csv, "id,note,raw\n1,updated,0xdeadbeef\n")?
+        let look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: upd_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "note", word: "text" }, bloodql.intake.Found { name: "raw", word: "bytes" }]
+        }
+        let goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "note", kind: "text", needs: false },
+            bloodql.intake.Goes { from: 2, name: "raw", kind: "blob", needs: false },
+        ]
+        assert bloodql.intake.start(s, 21, .Sqlite, look.clone(), bloodql.intake.Table { name: "users" }, goes.clone(), .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let put_done = bloodql.db.wait_for(s, 21, 15_000)
+        assert put_done.status == .Ok && bloodql.intake.fresh(put_done) == .Some(0)
+        bloodql.db.Engines.free(put_done.handle)
+
+        let mix_csv = "$dir/mix.csv"
+        std.sys.Fs.write_atomic(mix_csv, "id,email,note\n1,ada@example.com,updated2\n5,eve@example.com,inserted\n")?
+        let mix_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: mix_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }, bloodql.intake.Found { name: "note", word: "text" }]
+        }
+        let mix_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            bloodql.intake.Goes { from: 2, name: "note", kind: "text", needs: false },
+        ]
+        assert bloodql.intake.start(s, 25, .Sqlite, mix_look, bloodql.intake.Table { name: "users" }, mix_goes, .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let mix_done = bloodql.db.wait_for(s, 25, 15_000)
+        assert mix_done.status == .Ok && bloodql.intake.fresh(mix_done) == .Some(1)
+        bloodql.db.Engines.free(mix_done.handle)
+
+        let check = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT email, note, raw FROM users WHERE id = 1")])
+        assert check.status == .Ok
+        assert (bloodql.db.cell(check.handle, 0, 0) ?? "") == "ada@example.com"
+        assert (bloodql.db.cell(check.handle, 0, 1) ?? "") == "updated2"
+        assert (bloodql.db.cell(check.handle, 0, 2) ?? "") == "x'deadbeef'"
+        bloodql.db.Engines.free(check.handle)
+
+        // 2. THERE_STAY leaves existing key alone AND still reports NOT NULL violations on new rows (no INSERT OR IGNORE masking).
+        let stay_csv = "$dir/stay.csv"
+        std.sys.Fs.write_atomic(stay_csv, "id,note\n1,ignored\n2,missing-email\n")?
+        let stay_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: stay_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "note", word: "text" }]
+        }
+        let stay_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "note", kind: "text", needs: false },
+        ]
+        assert bloodql.intake.start(s, 22, .Sqlite, stay_look, bloodql.intake.Table { name: "users" }, stay_goes, .None, false, false, bloodql.intake.Same { there: .Stay, keys: ["id"] })
+        let stay_done = bloodql.db.wait_for(s, 22, 15_000)
+        assert stay_done.status == .Error && stay_done.written >= 1
+        bloodql.db.Engines.free(stay_done.handle)
+
+        // 3. Infinity in REAL column is rejected cleanly instead of crashing D1 JSON parsing.
+        let inf_csv = "$dir/inf.csv"
+        std.sys.Fs.write_atomic(inf_csv, "id,email,score\n3,bo@example.com,Infinity\n")?
+        let inf_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: inf_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }, bloodql.intake.Found { name: "score", word: "real" }]
+        }
+        let inf_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            bloodql.intake.Goes { from: 2, name: "score", kind: "real", needs: false },
+        ]
+        assert bloodql.intake.start(s, 23, .Sqlite, inf_look, bloodql.intake.Table { name: "users" }, inf_goes, .None, false, false, bloodql.intake.Same {})
+        let inf_done = bloodql.db.wait_for(s, 23, 15_000)
+        assert inf_done.status == .Error && inf_done.written == 1
+        bloodql.db.Engines.free(inf_done.handle)
+
+        // 4. SQL script with BEGIN / COMMIT strips explicit transaction control and runs cleanly.
+        let sql_file = "$dir/load.sql"
+        std.sys.Fs.write_atomic(sql_file, "BEGIN;\nINSERT INTO users (id, email, note) VALUES (4, 'lin@example.com', 'scripted');\nCOMMIT;\n")?
+        assert bloodql.intake.run_script(s, 24, bloodql.intake.How { path: sql_file, form: 2 }, false)
+        let scr_done = bloodql.db.wait_for(s, 24, 15_000)
+        assert scr_done.status == .Ok && scr_done.affected == 1
+        bloodql.db.Engines.free(scr_done.handle)
+
+        // 5. Cross-DB copy into an EXISTING D1 table with skip=false uses rewindable staging.
+        let src_file = "$dir/src.db"
+        std.sys.Fs.write_atomic(src_file, "")?
+        let src = bloodql.db.Engines.open(1, src_file, "", "", "", "")
+        defer { bloodql.db.Engines.close(src) }
+        let mk_src = exec_one(src, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE src_users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, note TEXT)"),
+            bloodql.db.Statement.of("INSERT INTO src_users VALUES (6, 'kai@example.com', 'copied')"),
+        ])
+        assert mk_src.status == .Ok
+        bloodql.db.Engines.free(mk_src.handle)
+        let copy = bloodql.crossing.Copy {
+            from: .Sqlite
+            source: bloodql.intake.Table { name: "src_users" }
+            fields: [
+                bloodql.catalog.Field { name: "id", kind: "integer", nullable: false, primary: true, link: "" },
+                bloodql.catalog.Field { name: "email", kind: "text", nullable: false, primary: false, link: "" },
+                bloodql.catalog.Field { name: "note", kind: "text", nullable: true, primary: false, link: "" },
+            ]
+            to: .Sqlite
+            table: bloodql.intake.Table { name: "users" }
+            goes: [
+                bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+                bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+                bloodql.intake.Goes { from: 2, name: "note", kind: "text", needs: false },
+            ]
+            new: false
+            skip: false
+            lasting: true
+        }
+        assert bloodql.crossing.start(src, 26, s, 27, copy, dir)
+        let copy_done = bloodql.db.wait_for(s, 27, 15_000)
+        assert copy_done.status == .Ok && copy_done.affected == 1
+        bloodql.db.Engines.free(copy_done.handle)
+        bloodql.db.Engines.cancel(src, 26)
+        let copied = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT email, note FROM users WHERE id = 6")])
+        assert copied.status == .Ok && (bloodql.db.cell(copied.handle, 0, 0) ?? "") == "kai@example.com" && (bloodql.db.cell(copied.handle, 0, 1) ?? "") == "copied"
+        bloodql.db.Engines.free(copied.handle)
+
+        // 6. An import into a new table that is stopped takes the table away again, whether the stop comes while the rows
+        // are on their way or while the table is being made.
+        for at in ["slow_drop", "slow_make"] {
+            let sd = open_d1(dir, at)
+            let cancel_csv = "$dir/cancel.csv"
+            let rows_csv = "id,email\n"
+            for i in 1..220 { rows_csv.push("$i,u$i@example.com\n") }
+            std.sys.Fs.write_atomic(cancel_csv, rows_csv)?
+            let c_look = bloodql.intake.Look {
+                how: bloodql.intake.How { path: cancel_csv, form: 0, apart: 44 }
+                columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }]
+            }
+            let c_goes = [
+                bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+                bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            ]
+            assert bloodql.intake.start(sd, 28, .Sqlite, c_look, bloodql.intake.Table { name: "cancelled_import" }, c_goes, .None, true, false, bloodql.intake.Same {})
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+            bloodql.db.Engines.cancel(sd, 28)
+            let c_done = bloodql.db.wait_for(sd, 28, 10_000)
+            assert c_done.status == .Stopped
+            bloodql.db.Engines.free(c_done.handle)
+            let gone_tbl = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cancelled_import'")])
+            assert gone_tbl.status == .Ok && (bloodql.db.cell(gone_tbl.handle, 0, 0) ?? "") == "0"
+            bloodql.db.Engines.free(gone_tbl.handle)
+            bloodql.db.Engines.close(sd)
+        }
+    }
+}
+
+test "CF-07 When Cloudflare says no" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf07")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Empty and whitespace tokens fail before dialing.
+        let empty = open_d1(dir, "main", "")
+        let r0 = exec_one(empty, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r0.status == .Lost && r0.failure.code == "password" && refused_password(r0.failure.message)
+        bloodql.db.Engines.free(r0.handle)
+        bloodql.db.Engines.close(empty)
+
+        let bad_tok = open_d1(dir, "main", "bad token")
+        let r1 = exec_one(bad_tok, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r1.status == .Lost && r1.failure.code == "28P01"
+        bloodql.db.Engines.free(r1.handle)
+        bloodql.db.Engines.close(bad_tok)
+
+        // 401 unauthorized -> 28P01 + refused_password.
+        let unauth = open_d1(dir, "main", "wrong-secret")
+        let r401 = exec_one(unauth, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r401.status == .Lost && r401.failure.code == "28P01" && refused_password(r401.failure.message)
+        assert !std.text.contains(r401.failure.message, "wrong-secret")
+        bloodql.db.Engines.free(r401.handle)
+        bloodql.db.Engines.close(unauth)
+
+        // 404, 302 redirect, 413, 429, 500 non-JSON.
+        for (db_id, want) in [("missing", "cannot find"), ("redirect", "redirect"), ("too-large", "too much"), ("busy", "busy"), ("down", "busy")] {
+            let s = open_d1(dir, db_id)
+            let r = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT 1")])
+            assert r.status != .Ok && std.text.contains(r.failure.message, want)
+            bloodql.db.Engines.free(r.handle)
+            bloodql.db.Engines.close(s)
+        }
+
+        // 500 JSON SQL error surfaces the SQL error instead of "busy".
+        let s500 = open_d1(dir, "err500")
+        let r500 = exec_one(s500, .Read, [bloodql.db.Statement.of("SELECT * FROM no_such_table_xyz")])
+        assert r500.status == .Error && std.text.contains(r500.failure.message, "no_such_table_xyz")
+        bloodql.db.Engines.free(r500.handle)
+        bloodql.db.Engines.close(s500)
+
+        // Cancelling an in-flight slow query stops promptly.
+        let slow = open_d1(dir, "slow")
+        defer { bloodql.db.Engines.close(slow) }
+        let warm = exec_one(slow, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert warm.status == .Ok
+        bloodql.db.Engines.free(warm.handle)
+        assert bloodql.db.run(slow, 77, .Read, 10, [bloodql.db.Statement.of("SELECT 'slow_wait'")])
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+        let from = std.sys.Clock.now()
+        bloodql.db.Engines.cancel(slow, 77)
+        let stopped = bloodql.db.wait_for(slow, 77, 5000)
+        assert stopped.status == .Stopped && std.sys.Clock.now() - from < 1_500_000_000
+        bloodql.db.Engines.free(stopped.handle)
+
+        // What was changing goes on over there when nobody listens any more, and the person hears of it.
+        assert bloodql.db.run(slow, 78, .Plain, 10, [bloodql.db.Statement.of("create table if not exists slow_wait (id integer)")])
+        std.sys.Clock.sleep(std.time.millis(1800))
+        bloodql.db.Engines.cancel(slow, 78)
+        let maybe = bloodql.db.wait_for(slow, 78, 5000)
+        assert maybe.status == .Stopped && std.text.contains(maybe.failure.message, "may still have done it")
+        bloodql.db.Engines.free(maybe.handle)
+
+        // The words of Cloudflare are for people who write a worker.
+        let free = open_d1(dir, "main")
+        let mark = exec_one(free, .Plain, [bloodql.db.Statement.of("savepoint a")])
+        assert mark.status == .Error && std.text.contains(mark.failure.message, "cannot keep a transaction open")
+        bloodql.db.Engines.free(mark.handle)
+        // A mistake in the SQL says where it is.
+        let slip = exec_one(free, .Plain, [bloodql.db.Statement.of("selec 1")])
+        assert slip.status == .Error && slip.failure.message == "near \"selec\": syntax error" && slip.failure.position == 1
+        bloodql.db.Engines.free(slip.handle)
+        bloodql.db.Engines.close(free)
+    }
+}
+
+test "CF-08 Everything that agents can do with Cloudflare D1" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf08")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        let c = mock_connection(dir, "main")
+        c.name = "Edge"
+        let s = c.open("d1-test-token")
+        let mk = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+            bloodql.db.Statement.of("CREATE INDEX idx_people_name ON people (name)"),
+            bloodql.db.Statement.of("CREATE TABLE orders (id INTEGER PRIMARY KEY, person_id INTEGER REFERENCES people(id))"),
+            bloodql.db.Statement.of("INSERT INTO people VALUES (1, 'Ana')"),
+        ])
+        assert mk.status == .Ok
+        bloodql.db.Engines.free(mk.handle)
+
+        // Catalog, D1_INSIDE, diagram, moving, and HEALTH_D1 all hide _cf_KV (and its autoindex) and stay within 5 compound SELECT terms.
+        let cat = exec_one(s, .Read, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.Sqlite))])
+        assert cat.status == .Ok
+        let has = bloodql.catalog.contents(cat.handle, cat.rows)
+        bloodql.db.Engines.free(cat.handle)
+        let saw_people = false
+        for o in has.objects {
+            assert !std.text.starts_with(o.name, "_cf_")
+            if o.name == "people" { saw_people = true }
+        }
+        assert saw_people
+
+        let ins = exec_one(s, .Read, [bloodql.catalog.inside_statement(.Sqlite, bloodql.catalog.Object { kind: "table", name: "orders" }, true)])
+        assert ins.status == .Ok && ins.rows >= 3
+        bloodql.db.Engines.free(ins.handle)
+
+        let diag = exec_one(s, .Read, [bloodql.diagram.statement(.Sqlite)])
+        assert diag.status == .Ok && diag.rows >= 4
+        bloodql.db.Engines.free(diag.handle)
+
+        let ix = exec_one(s, .Read, [bloodql.moving.indexes_statement(.Sqlite, "")])
+        assert ix.status == .Ok
+        bloodql.db.Engines.free(ix.handle)
+
+        // HEALTH_D1 index count must NOT count _cf_KV's sqlite_autoindex__cf_KV_1 (only idx_people_name -> 1).
+        let idx_count = exec_one(s, .Read, [bloodql.db.Statement.of("select count(*) from sqlite_schema where type = 'index' and name not like '^_cf^_%' escape '^' and tbl_name not like '^_cf^_%' escape '^'")])
+        assert idx_count.status == .Ok && (bloodql.db.cell(idx_count.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(idx_count.handle)
+        bloodql.db.Engines.close(s)
+
+        // MCP parity against the live mock D1 server via password_from + proxy_command.
+        assert bloodql.store.save(dir, [c.clone()])
+        std.sys.Fs.write_atomic("$dir/more.csv", "id,name\n1,Ana Updated\n2,Bo\n")?
+        let srv = bloodql.agents.Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
+        let wrong = ""
+        for (tool, args, want) in [
+            ("list_connections", "", "Cloudflare D1"),
+            ("get_connection", "", "account = \\\"acct_1\\\""),
+            ("test_connection", "", "Edge works."),
+            ("list_tables", "", "people"),
+            ("describe_table", "\"table\":\"orders\"", "person_id"),
+            ("describe_table", "\"table\":\"orders\"", "No index starts with person_id"),
+            ("run_query", "\"sql\":\"select name from people\"", "Ana"),
+            ("run_query", "\"sql\":\"delete from people\"", "Only reading"),
+            ("starter_board", "\"about\":\"health\"", "tbl_name not like '^_cf^_%'"),
+            ("add_connection", "\"link\":\"d1://acct_2/db_2\",\"reason\":\"r\"", "not open"),
+            ("add_connection", "\"link\":\"d1://secret@acct_2/db_2\",\"reason\":\"r\"", "Leave the API token out"),
+            ("add_connection", "\"link\":\"d1://acct_2/db_2?token=cf_secret_leak_check\",\"reason\":\"r\"", "not a link"),
+            ("update_connection", "\"account\":\"acct_2\",\"reason\":\"r\"", "not open"),
+            ("import_file", "\"file\":\"$dir/more.csv\",\"table\":\"people\",\"rows_already_there\":\"update\",\"reason\":\"r\"", "not open"),
+        ] {
+            let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Edge\"${if args == "" { "" } else { ",$args" }}}}}")
+            if !std.text.contains(said, want) { wrong.push("$tool $args\n  wanted: $want\n  got: $said\n") }
+        }
+        // Every tool that Cloudflare has no answer for says why, whatever it was asked.
+        let refusals = 0u64
+        for t in bloodql.agents.tool_names() {
+            let .Some(what) = bloodql.powers.of_tool(t) else { continue }
+            let why = bloodql.powers.lacks(c, what) ?? "nothing"
+            let given = "\"connection\":\"Edge\",\"reason\":\"r\",\"backup\":\"/tmp/x.sql\",\"table\":\"people\",\"action\":\"vacuum\",\"id\":\"1\""
+            let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":{$given}}}")
+            if !std.text.contains(said, why) { wrong.push("$t\n  wanted: $why\n  got: $said\n") }
+            refusals += 1
+        }
+        for (_, sess) in srv.sessions { bloodql.db.Engines.close(sess) }
+        assert wrong == "" && refusals == 10
+        let log = std.sys.Fs.read_text("$dir/agents.log") catch { _ => "" }
+        assert !std.text.contains(log, "cf_secret_leak_check") && !std.text.contains(log, "secret@")
+    } }
+}
+
+/// How many requests the pretend server got so far.
+priv fn trips(dir: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$dir/d1.db.trips") catch { _ => "" }).len() }
+
+priv fn first_cell(s: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let done = exec_one(s, .Read, [bloodql.db.Statement.of(sql)])
+    let said = if done.status == .Ok { bloodql.db.cell(done.handle, 0, 0) ?? "null" } else { done.failure.message.clone() }
+    bloodql.db.Engines.free(done.handle)
+    said
+}
+
+test "CF-09 A trigger does not make an edit look wrong" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf09")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table orders (id integer primary key, total integer)"),
+            bloodql.db.Statement.of("create table log (what text)"),
+            bloodql.db.Statement.of("create trigger noted after update on orders begin insert into log values ('a'), ('b'); end"),
+            bloodql.db.Statement.of("insert into orders values (1, 10), (2, 20)"),
+        ])
+        assert made.status == .Ok && made.affected == 2
+        bloodql.db.Engines.free(made.handle)
+
+        // Three rows changed as Cloudflare counts, and one as the person does.
+        let edit = exec_one(s, .Whole, [bloodql.db.Statement { sql: "update orders set total = 11 where id = 1", expected: .Some(1) }])
+        assert "${edit.status} ${edit.failure.message} ${edit.affected}" == "Status.Ok  1"
+        bloodql.db.Engines.free(edit.handle)
+        assert first_cell(s, "select total from orders where id = 1") == "11"
+        assert first_cell(s, "select count(*) from log") == "2"
+
+        let plain = exec_one(s, .Plain, [bloodql.db.Statement.of("update orders set total = 12")])
+        assert plain.status == .Ok && plain.affected == 2
+        bloodql.db.Engines.free(plain.handle)
+    }
+}
+
+test "CF-10 Whole numbers of any size from Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf10")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table near (id integer primary key, who text, more integer)"),
+            bloodql.db.Statement.of("insert into near values (9007199254740991, 'safe', 1), (9007199254740992, 'left', -9223372036854775807), (9007199254740993, 'right', 9223372036854775807), (4, '1234567890123456789', null), (5, char(1) || '7', 0)"),
+        ])
+        assert made.status == .Ok
+        bloodql.db.Engines.free(made.handle)
+
+        // Cloudflare rounds these, so two rows would show the same id. The order and a comment at the end stay out of the way.
+        let all = exec_one(s, .Read, [bloodql.db.Statement.of("select id, who, more from near order by id desc -- all of them")])
+        assert "${all.status} ${all.failure.message} ${all.rows}" == "Status.Ok  5"
+        let seen = ""
+        for row in 0..5 { seen.push("${bloodql.db.cell(all.handle, row, 0) ?? "null"} ${bloodql.db.cell(all.handle, row, 1) ?? "null"} ${bloodql.db.cell(all.handle, row, 2) ?? "null"}\n") }
+        assert seen == "9007199254740993 right 9223372036854775807\n9007199254740992 left -9223372036854775807\n9007199254740991 safe 1\n5 \u{1}7 0\n4 1234567890123456789 null\n"
+        assert all.columns[0].name == "id" && all.columns[0].kind == "integer" && all.columns[1].kind == ""
+        bloodql.db.Engines.free(all.handle)
+        assert first_cell(s, "with a as (select max(id) as top from near) select top from a;") == "9007199254740993"
+
+        // An edit finds the one row that it is about.
+        let edit = exec_one(s, .Whole, [bloodql.db.Statement { sql: "update near set who = 'mine' where id = @num1", values: [.Some("9007199254740993")], expected: .Some(1) }])
+        assert "${edit.status} ${edit.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(edit.handle)
+        assert first_cell(s, "select group_concat(who) from (select who from near where id > 9007199254740990 order by id)") == "safe,left,mine"
+
+        // What changed something cannot be asked again, so the number says that it is not exact.
+        let back = exec_one(s, .Plain, [bloodql.db.Statement.of("insert into near values (9007199254740995, 'new', 0) returning id")])
+        assert back.status == .Ok && std.text.starts_with(bloodql.db.cell(back.handle, 0, 0) ?? "", "≈ ")
+        bloodql.db.Engines.free(back.handle)
+    }
+}
+
+test "CF-11 Few journeys to Cloudflare" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf11")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        // The first question is the first trip. Nothing goes ahead of it to see whether anybody is there.
+        assert first_cell(s, "select 1") == "1" && trips(dir) == 1
+        let made = exec_one(s, .Plain, [bloodql.db.Statement.of("create table many (id integer primary key, name text, price real, seen blob)")])
+        assert made.status == .Ok && trips(dir) == 2
+        bloodql.db.Engines.free(made.handle)
+
+        // On the real one every row counts against what an account may write in a day. `tools/real_d1.py` leaves this file.
+        let many = if (try std.sys.Fs.read_text("$dir/d1.db.begun")).ok() is .Some(_) { 2_000u64 } else { 10_000 }
+        // Ten thousand rows, with a quote, a letter from elsewhere, a missing value and a very large id among them.
+        let text = "id,name,price,seen\n9007199254740993,\"O\"\"Brien\nž\",0.1,0x00ff\n"
+        for i in 1..many { text.push("$i,name $i,,\n") }
+        std.sys.Fs.write_atomic("$dir/many.csv", text)?
+        let look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: "$dir/many.csv", form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "name", word: "text" }, bloodql.intake.Found { name: "price", word: "real" }, bloodql.intake.Found { name: "seen", word: "bytes" }]
+        }
+        let goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "name", kind: "text", needs: false },
+            bloodql.intake.Goes { from: 2, name: "price", kind: "real", needs: false },
+            bloodql.intake.Goes { from: 3, name: "seen", kind: "blob", needs: false },
+        ]
+        let before = trips(dir)
+        assert bloodql.intake.start(s, 31, .Sqlite, look, bloodql.intake.Table { name: "many" }, goes, .None, false, false, bloodql.intake.Same {})
+        let done = bloodql.db.wait_for(s, 31, 30_000)
+        assert "${done.status} ${done.failure.message} ${done.affected}" == "Status.Ok  $many"
+        bloodql.db.Engines.free(done.handle)
+        let took = trips(dir) - before
+        assert "$many rows in few trips, $took <= 4 is ${took <= 4}" == "$many rows in few trips, $took <= 4 is true"
+        assert first_cell(s, "select count(*) || ' ' || max(id) || ' ' || (select name || typeof(price) || hex(seen) from many order by id desc limit 1) from many") == "$many 9007199254740993 O\"Brien\nžreal00FF"
+
+        // Rows that are there change, the last of two with the same key counts, and only new ones are counted as new.
+        std.sys.Fs.write_atomic("$dir/again.csv", "id,name\n1,first\n1,second\n20001,new\n20001,newer\n9007199254740993,large\n")?
+        let same = bloodql.intake.Look {
+            how: bloodql.intake.How { path: "$dir/again.csv", form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "name", word: "text" }]
+        }
+        let two = [bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true }, bloodql.intake.Goes { from: 1, name: "name", kind: "text", needs: false }]
+        assert bloodql.intake.count(s, 33, .Sqlite, same, bloodql.intake.Table { name: "many" }, two, ["id"])
+        let told = bloodql.db.wait_for(s, 33, 30_000)
+        assert "${told.status} ${told.failure.message} ${bloodql.db.cell(told.handle, 0, 0) ?? ""} rows, ${bloodql.db.cell(told.handle, 0, 1) ?? ""} new, ${bloodql.db.cell(told.handle, 0, 2) ?? ""} there" == "Status.Ok  5 rows, 1 new, 2 there"
+        bloodql.db.Engines.free(told.handle)
+        assert bloodql.intake.start(s, 32, .Sqlite, same, bloodql.intake.Table { name: "many" }, two, .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let put = bloodql.db.wait_for(s, 32, 30_000)
+        assert "${put.status} ${put.failure.message}" == "Status.Ok " && bloodql.intake.fresh(put) == .Some(1)
+        bloodql.db.Engines.free(put.handle)
+        assert first_cell(s, "select group_concat(name) from (select name from many where id in (1, 20001, 9007199254740993) order by id)") == "second,newer,large"
+    }
+}
+
+priv fn send_look(s: u64, ticket: u64, move one: bloodql.db.Statement) needs { bloodql.db.Engines } { let _ = bloodql.db.run(s, ticket, .Read, 100, [one]) }
+
+test "CF-14 What waits goes along" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf14")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table jars (id integer primary key, label text)"),
+            bloodql.db.Statement.of("insert into jars values (9007199254740993, 'large'), (1, 'small')"),
+        ])
+        assert made.status == .Ok
+        bloodql.db.Engines.free(made.handle)
+
+        // Three questions, one journey, and every answer goes to the one that asked. A rounded key costs one more.
+        let before = trips(dir)
+        send_look(s, 1, bloodql.db.Statement.ours("select 'first'"))
+        send_look(s, 2, bloodql.db.Statement.of("select label from jars order by id"))
+        send_look(s, 3, bloodql.db.Statement.of("select id from jars order by id desc"))
+        let said = ""
+        for ticket in [1u64, 2, 3] {
+            let one = bloodql.db.wait_for(s, ticket, 5000)
+            said.push("${one.status} ${one.rows} ${bloodql.db.cell(one.handle, 0, 0) ?? ""}, ")
+            bloodql.db.Engines.free(one.handle)
+        }
+        assert said == "Status.Ok 1 first, Status.Ok 2 small, Status.Ok 2 9007199254740993, "
+        assert trips(dir) - before == 2
+
+        // One that is refused takes nothing away from the others.
+        send_look(s, 4, bloodql.db.Statement.ours("select 'first'"))
+        send_look(s, 5, bloodql.db.Statement.of("select lid from jars"))
+        send_look(s, 6, bloodql.db.Statement.of("select count(*) from jars"))
+        let four = bloodql.db.wait_for(s, 4, 5000)
+        let five = bloodql.db.wait_for(s, 5, 5000)
+        let six = bloodql.db.wait_for(s, 6, 5000)
+        assert "${four.status} ${four.failure.message} ${bloodql.db.cell(four.handle, 0, 0) ?? ""} | ${five.status} ${five.failure.message} | ${six.status} ${bloodql.db.cell(six.handle, 0, 0) ?? ""}" == "Status.Ok  first | Status.Error no such column: lid | Status.Ok 2"
+        for one in [four.handle, five.handle, six.handle] { bloodql.db.Engines.free(one) }
+
+        // A change is never taken along, and what is read after it sees it.
+        send_look(s, 7, bloodql.db.Statement.ours("select count(*) from jars"))
+        let _ = bloodql.db.run(s, 8, .Plain, 100, [bloodql.db.Statement.of("insert into jars values (2, 'new')")])
+        send_look(s, 9, bloodql.db.Statement.of("select count(*) from jars"))
+        let seven = bloodql.db.wait_for(s, 7, 5000)
+        let eight = bloodql.db.wait_for(s, 8, 5000)
+        let nine = bloodql.db.wait_for(s, 9, 5000)
+        assert bloodql.db.cell(seven.handle, 0, 0) == .Some("2") && eight.status == .Ok && bloodql.db.cell(nine.handle, 0, 0) == .Some("3")
+        for one in [seven.handle, eight.handle, nine.handle] { bloodql.db.Engines.free(one) }
+
+        // Stopping the first one leaves the one behind it alone.
+        send_look(s, 10, bloodql.db.Statement.ours("with recursive n(i) as (select 1 union all select i + 1 from n where i < 900000000) select count(*) from n"))
+        send_look(s, 11, bloodql.db.Statement.of("select 'still here'"))
+        std.sys.Clock.sleep(std.time.millis(200))
+        bloodql.db.Engines.cancel(s, 10)
+        let ten = bloodql.db.wait_for(s, 10, 5000)
+        let eleven = bloodql.db.wait_for(s, 11, 20_000)
+        assert ten.status == .Stopped && bloodql.db.cell(eleven.handle, 0, 0) == .Some("still here")
+        for one in [ten.handle, eleven.handle] { bloodql.db.Engines.free(one) }
+    }
+}

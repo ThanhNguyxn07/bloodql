@@ -228,7 +228,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!k && t->kind == KIND_REAL) {
                 static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
                 for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
-                    if (l->engine == 'm' || (l->engine == 's' && i == 0)) return "This database cannot keep a number like this.";
+                    if (l->engine == 'm' || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
                     if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
                     const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
                     put(l, at, AS_NUMBER, as, strlen(as));
@@ -381,17 +381,8 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 
 // ---- sending
 
-static void forget(Result *r) {
-    free(r->error);
-    free(r->code);
-    free(r->hint);
-    r->error = r->code = r->hint = NULL;
-    r->status = BQL_OK;
-    r->position = 0;
-}
-
 // Where rows cannot be taken back, the first one that the server refuses ends it.
-static bool lasting(const Load *l) { return l->engine == 'c' && !*l->undo; }
+static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
 // Sends what is held. False when nothing more should follow, with the reason in the answer.
@@ -424,7 +415,7 @@ static bool flush(Load *l) {
         if (l->fault < 0 && l->many > 1) {
             // Somewhere in here is a row that does not fit. The first half comes next.
             l->window = l->many / 2;
-            forget(r);
+            result_forget(r);
             continue;
         }
         uint32_t which = at + (l->fault < 0 ? 0 : (uint32_t)l->fault);
@@ -432,7 +423,7 @@ static bool flush(Load *l) {
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
         bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
-        forget(r);
+        result_forget(r);
         l->gone[which] = 1;
         l->refused = true;
         l->bad_rows++;
@@ -543,10 +534,10 @@ static bool ask_number(Load *l, const char *sql, uint64_t *out) {
 
 // How many rows wait, how many keys they have, and how many of those the table has already. A key without a value is
 // never the same as another one.
-static bool count_waiting(Load *l) {
-    uint64_t rows = 0, keys = 0, empty = 0, there = 0;
+static bool ask_waiting(Load *l) {
+    uint64_t keys = 0, empty = 0;
     static const char *const heads[] = { "SELECT COUNT(*) FROM ", "SELECT COUNT(*) FROM (SELECT DISTINCT ", "SELECT COUNT(*) FROM ", "SELECT COUNT(*) FROM (SELECT DISTINCT " };
-    uint64_t *const to[] = { &rows, &keys, &empty, &there };
+    uint64_t *const to[] = { &l->count_of.rows, &keys, &empty, &l->count_of.there };
     Buf sql = { 0 };
     bool ok = true;
     for (int i = 0; ok && i < 4; i++) {
@@ -561,10 +552,16 @@ static bool count_waiting(Load *l) {
         ok = ask_number(l, sql.data, to[i]);
     }
     free(sql.data);
-    if (!ok) return false;
+    l->count_of.keys = keys + empty;
+    return ok;
+}
+
+static bool count_waiting(Load *l) {
+    // Where no table can wait, they were counted on the way.
+    if (!l->way->counts && !ask_waiting(l)) return false;
     Result *r = l->r;
     const char *const names[] = { "rows", "new", "there" };
-    const uint64_t values[] = { rows, keys + empty - there, there };
+    const uint64_t values[] = { l->count_of.rows, l->count_of.keys - l->count_of.there, l->count_of.there };
     result_columns(r, 3);
     for (int i = 0; i < 3; i++) {
         char text[24];
@@ -671,7 +668,7 @@ void load_run(Session *s, Request *q, Result *r) {
     Load *l = calloc(1, sizeof *l);
     if (!l) abort();
     l->way = s->engine->loader;
-    l->engine = s->engine == &pg_engine ? 'p' : s->engine == &sqlite_engine ? 's' : s->engine == &mysql_engine ? 'm' : 'c';
+    l->engine = s->engine->speaks;
     l->s = s; l->q = q; l->r = r;
     l->before = q->list[0].sql;
     l->undo = q->list[1].sql;
@@ -703,7 +700,7 @@ void load_run(Session *s, Request *q, Result *r) {
         source_columns(l->src, names);
         for (uint32_t i = 0; i < names; i++) l->src->names[i] = copy_text(q->list[3].values[PLACE_VALUES + i]);
     }
-    // Nothing can be taken back in ClickHouse, so every value is tried before the first one goes in.
+    // Earlier batches cannot be taken back, so every value is tried before the first one goes in.
     bool fine = true;
     if (!l->skip && lasting(l)) {
         l->trying = true;
@@ -725,10 +722,10 @@ void load_run(Session *s, Request *q, Result *r) {
         result_fail(r, BQL_ERROR, why);
         fine = false;
     }
-    if (s->cancelled && !fine) result_fail(r, BQL_CANCELLED, "Stopped.");
+    if (s->cancelled && !fine && (!r->code || strcmp(r->code, "undo"))) result_fail(r, BQL_CANCELLED, "Stopped.");
     if (!fine && r->status == BQL_OK && l->bad_rows) {
         char why[200];
-        if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. ClickHouse cannot take them back.", (unsigned long long)l->in);
+        if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. %s cannot take them back.", (unsigned long long)l->in, s->engine->title);
         else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was %s.", is_cross(l->src->path) ? "copied" : "imported");
         else snprintf(why, sizeof why, "%llu %s not fit, so nothing was %s.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do", is_cross(l->src->path) ? "copied" : "imported");
         result_fail(r, BQL_ERROR, why);
