@@ -212,6 +212,12 @@ Got Homebrew?
 brew install urosnikolic/tap/bloodql
 ```
 
+On NixOS? Try it without installing anything, or [add it to your system](docs/NIXOS.md).
+
+```sh
+nix run github:UrosNikolic/bloodql
+```
+
 Rather have a file? Pick yours.
 
 | | |
