@@ -319,6 +319,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 s.grid = bloodql.grid.Grid.of(move done, move cut)
                 if old != 0 { bloodql.db.Engines.free(old) }
                 s.grid.lay(laid)
+                read_looks(mut s)
                 if same { s.grid.widths = move before }
                 if turns { turned(mut s, cut_off) }
                 vigil_came(mut s, ticket, picked)
@@ -683,6 +684,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             sort_by(mut s, i, how, true)
         }
         .Columns(what) => columns_do(mut s, move what, mut c)
+        .ShowAs(i, look) => show_as(mut s, i, look)
+        .FormatNew(i) => new_format(mut s, i)
         .SpanDown { row, column, keep } => {
             s.in_table = true
             if s.editing && row == s.selected && column == s.column { return }
@@ -1140,7 +1143,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             let out = ""
             for i in 0..s.grid.seen() {
                 if i > 0 { out.push("\t") }
-                out.push(bloodql.grid.tabbed(shown(s, edit_at(s, s.selected), s.selected, i, true).text ?? ""))
+                out.push(bloodql.grid.tabbed(seen_at(s, format_of(s, i), edit_at(s, s.selected), s.selected, i)))
             }
             copy_out(mut s, out, "Copied the row")
         }
@@ -1662,7 +1665,7 @@ priv fn close_menu(mut s: State, mut c: ui.Cmds<Msg>) {
 
 fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {
     if s.selected >= total(s) || column >= s.grid.columns.len() { return }
-    let text = shown(s, edit_at(s, s.selected), s.selected, column, true).text ?? ""
+    let text = seen_at(s, format_of(s, column), edit_at(s, s.selected), s.selected, column)
     copy_out(mut s, text, "Copied the value")
 }
 
