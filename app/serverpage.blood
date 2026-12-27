@@ -37,6 +37,13 @@ struct Server {
     at: i64 = 0
     /// The sizes, the days they are compared over, and the pieces of the table that is open.
     space: Option<bloodql.space.Space> = .None
+    /// What everybody may see of it, what only some may, and how many of those questions are answered.
+    plain: bloodql.space.Space = bloodql.space.Space {}
+    beside: bloodql.space.Space = bloodql.space.Space {}
+    coming: bloodql.space.Space = bloodql.space.Space {}
+    more: u64 = 0
+    /// Whether this user may not see how often an index is used.
+    unseen: bool = false
     grown: Option<i64> = .None
     rank: bloodql.space.Rank = .Size
     pieces: Option<Vec<bloodql.space.Piece>> = .None
@@ -64,7 +71,7 @@ priv const BUSY_H: f32 = 52.0
 const BUSY_EVERY: i64 = 2000
 const LOADS_EVERY: i64 = 4000
 
-fn has_server(kind: bloodql.db.Kind) -> bool { kind == .Postgres || kind == .MySql || kind == .ClickHouse }
+fn has_server(kind: bloodql.db.Kind) -> bool { kind == .Postgres || kind == .MySql || kind == .ClickHouse || kind == .SqlServer }
 
 fn enter_server(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     if s.session == 0 || !(has_server(kind_of(s)) || kind_of(s) == .Sqlite) { return }
@@ -118,17 +125,17 @@ fn leave_server(mut s: State) { s.server = Server { page: s.server.page, span: s
 fn ask_loads(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     s.server.problem = ""
     let kind = kind_of(s)
-    if kind == .Postgres && s.server.schema == "" { s.server.ticket = ask(mut s, bloodql.db.Statement.ours(bloodql.server.probe()), 1); s.server.asked = .Probe; return }
+    if kind == .Postgres && s.server.schema == "" { s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(bloodql.server.probe()), 1); s.server.asked = .Probe; return }
     // ClickHouse keeps every run with its time, so nothing has to be compared there.
     let back = if s.server.from is .Some(_) { std.num.max<i64>((std.sys.Clock.wall().ns - s.server.from_at) / 1_000_000_000, 1).to_u64() } else { s.server.span.seconds() }
     let most = if s.server.from is .Some(_) { bloodql.server.EVERYTHING } else { bloodql.server.MOST }
     let sql = bloodql.server.costliest(kind, s.server.schema, s.server.version, back, most)
-    s.server.ticket = ask(mut s, bloodql.db.Statement.looks(sql), most)
+    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.looks(sql), most)
     s.server.asked = .Loads
 }
 
 fn ask_busy(mut s: State) needs { bloodql.db.Engines } {
-    s.server.ticket = ask(mut s, bloodql.db.Statement.looks(bloodql.server.running(kind_of(s))), 500)
+    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.looks(bloodql.server.running(kind_of(s))), 500)
     s.server.asked = .Busy
 }
 
@@ -143,7 +150,7 @@ fn server_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
 /// Every few seconds, unless the last answer is still on its way.
 fn busy_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } { if s.session != 0 && s.server.ticket == 0 { if s.server.page == .Running { ask_busy(mut s) } else if s.server.page == .Costly { ask_loads(mut s) } } }
 
-priv fn answer_rows(done: bloodql.db.Outcome) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines } {
+fn answer_rows(done: bloodql.db.Outcome) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines } {
     let rows: Vec<Vec<Option<str>>> = []
     for r in 0..done.rows { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i)) }; rows.push(move row) }
     rows
@@ -153,6 +160,7 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
     let asked = s.server.asked
     s.server.ticket = 0
     s.server.asked = .Nothing
+    if watch_failed(mut s, done) { enter_server(mut s); return }
     let kind = kind_of(s)
     if asked == .Quiet { if done.status != .Ok { let why = done.failure.message.clone(); tell(mut s, why) } else if s.server.page == .Space { ask_space(mut s) } else { ask_busy(mut s) }; return }
     if asked == .Plan {
@@ -164,7 +172,13 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
     if asked == .Changed { people_changed(mut s, done); return }
     if asked == .Housed { housed(mut s, done); return }
     if asked == .Sent { let said = if done.status == .Ok { s.server.told.clone() } else { sentence(done.failure.message) }; tell(mut s, said); return }
-    if (asked == .Copies || asked == .Pieces) && done.status != .Ok { if asked == .Pieces { s.server.pieces = .Some([]) }; return }
+    if asked == .Copies && done.status != .Ok { copies_came(mut s, []); return }
+    if asked == .Pieces && done.status != .Ok {
+        if kind == .SqlServer && !s.server.unseen { s.server.unseen = true; ask_pieces(mut s); return }
+        s.server.pieces = .Some([])
+        ask_copies(mut s)
+        return
+    }
     if asked == .Space && done.status == .Error && bloodql.space.passing(done.failure) && s.server.tries < bloodql.space.TRIES {
         s.server.tries += 1
         ask_space(mut s)
@@ -173,7 +187,7 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
     s.server.tries = 0
     if done.status != .Ok {
         s.server.problem = done.failure.message.clone()
-        s.server.off = refusal(kind, done.failure.message)
+        s.server.off = bloodql.server.refusal(kind, done.failure.message, match s.current { .Some(c) => c.user.clone(), .None => "" })
         return
     }
     let rows = answer_rows(done)
@@ -205,21 +219,12 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
         }
         .Space => { s.server.problem = ""; space_came(mut s, rows) }
         .Copies => copies_came(mut s, rows)
-        .Pieces => { s.server.pieces = .Some(bloodql.space.read_pieces(rows)); if s.server.space is .Some(all) { if all.words.len() == 0 { ask_copies(mut s) } } }
+        .Pieces => { s.server.pieces = .Some(bloodql.space.read_pieces(rows)); ask_copies(mut s) }
         .People => { s.server.problem = ""; people_came(mut s, rows) }
         .Rights => s.server.rights = .Some(bloodql.people.read_rights(rows))
         .Dials => { s.server.problem = ""; dials_came(mut s, rows) }
         _ => ()
     }
-}
-
-/// A refusal in words that say what to do.
-priv fn refusal(kind: bloodql.db.Kind, why: str) -> Option<bloodql.server.Off> {
-    let l = std.text.lower(why)
-    if kind == .Postgres && std.text.contains(l, "shared_preload_libraries") { return bloodql.server.off("public", true, "") }
-    if kind == .MySql && std.text.contains(l, "denied") { return .Some(bloodql.server.Off { title: "This user may not see what the server counts", why: "Somebody with more rights can run this for the user of this connection.", sql: "grant select on performance_schema.* to 'user'@'host'" }) }
-    if kind == .ClickHouse && std.text.contains(l, "query_log") { return .Some(bloodql.server.Off { title: "This server keeps no log of its queries yet", why: "The log begins with the first query that is written down. This turns it on for a user.", sql: "alter user default settings log_queries = 1" }) }
-    .None
 }
 
 /// The numbers that show, which are those since a moment when the person chose one.
@@ -242,13 +247,14 @@ fn open_load_at(mut s: State, id: str) needs { bloodql.db.Engines } {
     s.server.planned = false
     let .Some(one) = open_load(s) else { return }
     s.tickets += 1
-    let steps = bloodql.server.plan_steps(kind_of(s), one.sql)
+    let steps = bloodql.server.plan_steps(kind_of(s), one.sql, one.id)
     if steps.len() == 0 { s.server.planned = true; return }
     let work: Vec<bloodql.db.Statement> = []
     for sql in steps { work.push(bloodql.db.Statement.looks(sql)) }
-    if s.server.ticket != 0 { bloodql.db.Engines.cancel(s.session, s.server.ticket) }
+    let session = watch_session(mut s)
+    if s.server.ticket != 0 { bloodql.db.Engines.cancel(session, s.server.ticket) }
     let ticket = s.tickets
-    if bloodql.db.run(s.session, ticket, .Read, 0, work) { s.server.ticket = ticket; s.server.asked = .Plan }
+    if bloodql.db.run(session, ticket, .Read, 0, work) { s.server.ticket = ticket; s.server.asked = .Plan }
 }
 
 /// Counts only what happens from this moment on.
@@ -271,7 +277,8 @@ fn end_session(mut s: State, id: str, all: bool) needs { bloodql.db.Engines } {
     if sql == "" { return }
     s.tickets += 1
     let ticket = s.tickets
-    if bloodql.db.run(s.session, ticket, .Plain, 1, [bloodql.db.Statement.of(sql)]) { s.server.ticket = ticket; s.server.asked = .Quiet; tell(mut s, if all { "Ended the session" } else { "Stopped the statement" }) }
+    let session = watch_session(mut s)
+    if bloodql.db.run(session, ticket, .Plain, 1, [bloodql.db.Statement.of(sql)]) { s.server.ticket = ticket; s.server.asked = .Quiet; tell(mut s, if all { "Ended the session" } else { "Stopped the statement" }) }
 }
 
 /// Stops a change of ClickHouse that is still going, with a second click.
@@ -282,7 +289,8 @@ fn end_change(mut s: State, id: str) needs { bloodql.db.Engines } {
     s.server.ending = ""
     s.tickets += 1
     let ticket = s.tickets
-    if bloodql.db.run(s.session, ticket, .Plain, 1, [bloodql.db.Statement.of(bloodql.space.stop_change(id))]) { s.server.ticket = ticket; s.server.asked = .Quiet; tell(mut s, "Stopped the change. What it has done already stays") }
+    let session = watch_session(mut s)
+    if bloodql.db.run(session, ticket, .Plain, 1, [bloodql.db.Statement.of(bloodql.space.stop_change(id))]) { s.server.ticket = ticket; s.server.asked = .Quiet; tell(mut s, "Stopped the change. What it has done already stays") }
 }
 
 /// What can be looked at on this kind of server.
@@ -357,12 +365,12 @@ priv fn has_tools(s: State) -> bool { s.server.page != .Running && s.server.page
 priv fn server_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let kind = kind_of(s)
     if s.server.page == .Space && kind != .Sqlite { two_words(mut v, t, "places", "Tables", "Databases", s.server.places, .ServerPlaces(false), .ServerPlaces(true)) }
-    if s.server.page == .Settings && kind != .Sqlite { two_words(mut v, t, "every", "Changed", "All", s.server.every, .ServerEvery(false), .ServerEvery(true)) }
+    if s.server.page == .Settings && kind != .Sqlite { two_words(mut v, t, "every", if kind == .SqlServer { "Pending" } else { "Changed" }, "All", s.server.every, .ServerEvery(false), .ServerEvery(true)) }
     if !(s.server.page == .Settings && kind == .Sqlite) { search_box(s, t, mut v) }
     if s.server.page == .Space && s.server.places { button(mut v, t, "new-place", "New database", false, .House(.New)) }
     if s.server.page == .Costly { chooser(mut v, t, "span", "", span_words(s), .ServerSpan) }
     if s.server.page == .People { button(mut v, t, "new", "New user", false, .People(.New)) }
-    if s.server.page == .Space && !s.server.places && (kind == .Postgres || kind == .Sqlite) { button(mut v, t, "whole", "Maintenance", false, .ServerWhole(!s.server.whole)) }
+    if s.server.page == .Space && !s.server.places && (kind == .Postgres || kind == .Sqlite || kind == .SqlServer) { button(mut v, t, "whole", "Maintenance", false, .ServerWhole(!s.server.whole)) }
 }
 
 fn server_room(s: State) -> (f32, f32) {
@@ -634,7 +642,7 @@ priv fn busy_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.V
                 v.row("ms", ui.Box { w: fixed(90.0), justify: .End }) { mut v => if one.gone == 0 { v.text("t", ms_text(one.ms), number) } }
                 v.row("do", ui.Box { w: fixed(if w > 700.0 { 190.0 } else { 150.0 }), justify: .End, gap: 8.0 }) { mut v =>
                     if one.gone > 0 { return }
-                    if one.state == "active" { button(mut v, t, "stop", "Stop", false, .ServerStop { id: one.id.clone(), all: false }) }
+                    if kind_of(s) != .SqlServer && one.state == "active" { button(mut v, t, "stop", "Stop", false, .ServerStop { id: one.id.clone(), all: false }) }
                     if kind_of(s) != .ClickHouse { button(mut v, t, "end", if s.server.ending == one.id { "Really end" } else { "End" }, s.server.ending == one.id, .ServerStop { id: one.id.clone(), all: true }) }
                 }
             }

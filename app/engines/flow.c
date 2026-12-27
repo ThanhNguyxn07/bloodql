@@ -67,6 +67,17 @@ int kind_of(const char *type) {
     return KIND_TEXT;
 }
 
+// Some names mean something else in SQL Server. PostgreSQL writes money with a sign and commas, and its bit is a row of bits.
+int kind_in(const char *type, char engine) {
+    if (engine != 't') return kind_of(type);
+    if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
+    if (strcasecmp(type, "bit") == 0) return KIND_BOOL;
+    if (strcasecmp(type, "image") == 0 || strcasecmp(type, "timestamp") == 0 || strcasecmp(type, "rowversion") == 0) return KIND_BYTES;
+    if (begins(type, "datetimeoffset")) return KIND_MOMENT;
+    if (begins(type, "smalldatetime")) return KIND_STAMP;
+    return kind_of(type);
+}
+
 bool plain_number(const char *p, size_t n) {
     size_t i = 0, from;
     if (i < n && p[i] == '-') i++;
@@ -458,14 +469,16 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
     // The ways to write no bytes and no end, which have no literal of their own.
     if (c->raw && engine == 'm' && c->len == 2) { buf_say(o, "''"); return; }
     if (c->raw && engine == 's' && c->len >= 3 && !strncasecmp(c->data + c->len - 3, "inf", 3)) { buf_say(o, c->data[0] == '-' ? "-9e999" : "9e999"); return; }
-    if (c->raw || (kind == KIND_NESTED && engine == 'c') || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
+    if (c->raw || (kind == KIND_NESTED && engine == 'c') || (kind == KIND_BOOL && engine == 't' && is_truth(c)) || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
         buf_add(o, c->data, c->len);
         return;
     }
     bool slashes = engine == 'm' || engine == 'c';
-    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : "'");
+    // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
+    bool stamp = engine == 't' && kind == KIND_STAMP && c->len > 10 && c->data[10] == ' ';
+    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : engine == 't' ? "N'" : "'");
     for (size_t i = 0; i < c->len; i++) {
-        char b = c->data[i];
+        char b = stamp && i == 10 ? 'T' : c->data[i];
         if (b == '\'') buf_add(o, "'", 1);
         if (b == '\\' && slashes) buf_add(o, "\\", 1);
         buf_add(o, &b, 1);
@@ -586,7 +599,7 @@ static bool begin(Flow *f, const Result *r) {
         if (at >= r->columns) return flow_fail(f, "The columns are not the ones they were.");
         f->names[i] = copy_text(r->names[at]);
         f->types[i] = copy_text(r->types[at]);
-        f->kinds[i] = (uint8_t)kind_of(f->types[i]);
+        f->kinds[i] = (uint8_t)kind_in(f->types[i], f->engine);
     }
     if (f->shown) { f->fd = 0; return !f->form->begin || f->form->begin(f, r); }
     f->fd = is_cross(f->path) ? cross_write(f->path) : open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);

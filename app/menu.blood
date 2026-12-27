@@ -1215,7 +1215,13 @@ fn only_value(mut s: State, yes: bool) needs { bloodql.db.Engines } {
     let name = bloodql.catalog.easy_name(kind, s.grid.columns[s.column].name)
     // A text column needs the quotes also around digits.
     let number = bloodql.grid.is_number(s.grid.columns[s.column].kind) || std.text.contains(s.grid.columns[s.column].kind, "int")
-    let one = match value { .None => "$name is ${if yes { "" } else { "not " }}null", .Some(text) => if yes { "$name = ${if number { easy_value(kind, text) } else { bloodql.edits.literal(kind, .Some(text.clone())) }}" } else { "($name <> ${if number { easy_value(kind, text) } else { bloodql.edits.literal(kind, .Some(text.clone())) }} or $name is null)" } }
+    let one = match value {
+        .None => "$name is ${if yes { "" } else { "not " }}null"
+        .Some(text) => {
+            let said = if number { easy_value(kind, text) } else { bloodql.edits.literal_for(kind, s.grid.columns[s.column].kind, .Some(text.clone())) }
+            if yes { "$name = $said" } else { "($name <> $said or $name is null)" }
+        }
+    }
     narrow(mut s, one)
 }
 

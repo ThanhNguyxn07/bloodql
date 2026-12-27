@@ -98,7 +98,8 @@ static void veil(Result *r) {
     r->veiled = must(calloc(r->columns ? r->columns : 1, 1));
     for (uint32_t i = 0; i < r->columns; i++) {
         const char *name = r->names[i] ? r->names[i] : "", *place = r->places[i] ? strrchr(r->places[i], '\n') : NULL;
-        bool numbers = r->types[i] && kind_of(r->types[i]) != KIND_TEXT && kind_of(r->types[i]) != KIND_JSON && kind_of(r->types[i]) != KIND_NESTED;
+        int kind = r->types[i] ? kind_in(r->types[i], r->flow ? r->flow->engine : 0) : KIND_TEXT;
+        bool numbers = kind != KIND_TEXT && kind != KIND_JSON && kind != KIND_NESTED;
         r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1)))) ? 1 : numbers ? 2 : 0;
         // A column of numbers in a file cannot hold dots.
         if (r->veiled[i] == 1 && r->flow && numbers) r->veiled[i] = 3;
@@ -114,6 +115,10 @@ static void quiet(char *text) {
         if (strncmp(p, ")=(", 3) == 0) { from = p + 3; to = strrchr(from, ')'); }
         else if (strncmp(p, "row contains (", 14) == 0) { from = p + 14; to = strrchr(from, ')'); }
         else if (strncmp(p, "Duplicate entry '", 17) == 0) { from = p + 17; to = strstr(from, "' for key"); }
+        // SQL Server: a key that is there already, a text that is too long, and one that is no number or date.
+        else if (strncmp(p, "duplicate key value is (", 24) == 0) { from = p + 24; to = strrchr(from, ')'); }
+        else if (strncmp(p, "Truncated value: '", 18) == 0) { from = p + 18; to = strrchr(from, '\''); }
+        else if (strncmp(p, "char value '", 12) == 0) { from = p + 12; to = strstr(from, "' to data type"); if (!to) to = strstr(from, "' overflowed"); }
         if (!from || !to || to < from) { p++; continue; }
         // Three dots always fit where a value was, or it was shorter than that and tells little.
         size_t wide = (size_t)(to - from), dots = wide < 3 ? wide : 3;
@@ -372,6 +377,7 @@ void result_forget(Result *r) {
     r->error = r->code = r->hint = NULL;
     r->status = BQL_OK;
     r->position = 0;
+    r->part = 0;
 }
 
 void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
@@ -379,7 +385,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags &
 void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     Result *out = must(malloc(sizeof *out));
     *out = *r;
-    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides };
+    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides, .part = r->part + 1 };
     if (out->hides) quiet_failure(out);
     out->hides = NULL;
     out->more = true;
@@ -393,6 +399,13 @@ void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     pthread_mutex_unlock(&s->lock);
     out->window = s->window;
     if (closing) free_result(out); else deliver(out);
+}
+
+void result_more(Session *s, Request *q, Result *r, uint32_t i) {
+    enum { MOST = 1000 };
+    if (r->part < MOST - 1) { result_piece(s, q, r, i); return; }
+    if (r->part < MOST) session_note(s, 'w', "This gave more than 1,000 answers. The first 999 and the last one are kept.");
+    r->part = MOST;
 }
 
 void result_undone(Session *s, Result *r) {
@@ -545,7 +558,10 @@ bool session_open(Session *s, Result *r) {
     return ok;
 }
 
-static uint32_t engine_number(const Engine *e) { return e->speaks == 's' ? 1 : e->speaks == 'm' ? 3 : e->speaks == 'c' ? 4 : 0; }
+// Blood's Kind.number also includes jobs that do not talk to databases.
+static char speaks(uint32_t kind) {
+    return kind == 12 ? 't' : kind < 5 ? "pskmc"[kind] : 'p';
+}
 
 // Seconds that go on while the computer sleeps.
 static int64_t seconds_awake_or_not(void) {
@@ -632,15 +648,15 @@ static void *session_main(void *arg) {
             // An empty request only connects, which is how a connection is tested.
             const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
                 : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
-            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
+            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, s->engine->speaks);
             r->hides = q->hides;
             s->quiet = q->hides != NULL;
             s->seen_all = 0;
             limit(s, q);
             if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
-            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
+            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : s->engine->speaks == 'm' ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
-            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine && s->engine->speaks != 't') result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
@@ -696,6 +712,8 @@ static void *session_main(void *arg) {
     free(s->proxy);
     free(s->proxy_command);
     free(s->server_name);
+    free(s->moved_host);
+    free(s->moved_port);
     secret_wipe(s->proxy_password);
     secret_wipe(s->key_password);
     free(s->papers);
@@ -738,11 +756,11 @@ int32_t bql_wake_fd(void) {
 }
 
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
-// 4 for ClickHouse. Nothing is contacted until
+// 4 for ClickHouse. D1 uses 11 and SQL Server uses 12. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -984,7 +1002,7 @@ uint32_t bql_is_hidden(const uint8_t *own, size_t len, const uint8_t *name, size
 // Whether a statement would be refused while things are hidden.
 uint32_t bql_gives_away(uint32_t engine, const uint8_t *own, size_t len, const uint8_t *sql, size_t sql_len) {
     char *names = copy_bytes(own, len), *text = copy_bytes(sql, sql_len);
-    bool yes = gives_away(names, text, "pskmc"[engine < 5 ? engine : 0]) != NULL;
+    bool yes = gives_away(names, text, speaks(engine)) != NULL;
     free(names);
     free(text);
     return yes;
@@ -998,7 +1016,7 @@ uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows
 static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide,
                   uint32_t look, const uint8_t *head, size_t head_len) {
     char *where = copy_bytes(path, path_len), *table = copy_bytes(name, name_len);
-    Flow *f = flow_new(form, "pskmc"[engine < 5 ? engine : 0], where, table);
+    Flow *f = flow_new(form, speaks(engine), where, table);
     free(where);
     free(table);
     if (!f) return NULL;
@@ -1161,8 +1179,8 @@ static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many
         row_at(a, row, spots);
         for (uint32_t i = 0; i < a->columns; i++) {
             Spot *s = &spots[i];
-            // These two write their bytes the way they stand in SQL.
-            r->raw = s->n > 1 && kind_of(r->types[i]) == KIND_BYTES && ((f->engine == 'm' && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            // Keep binary literals in the dialect that wrote them.
+            r->raw = s->n > 1 && kind_in(r->types[i], f->engine) == KIND_BYTES && (((f->engine == 'm' || f->engine == 't') && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
             result_value(r, s->p, s->n < 0 ? 0 : (size_t)s->n, s->n < 0);
         }
     }
@@ -1445,6 +1463,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 11: return r->more;
     case 12: return r->open;
     case 13: return r->written;
+    case 14: return r->part;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }
