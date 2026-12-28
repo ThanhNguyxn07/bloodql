@@ -70,7 +70,12 @@ priv fn too_often(mut s: State) needs { bloodql.db.Engines } {
 
 /// Runs the selected statements, or the one under the caret.
 fn run_query(mut s: State, all: bool) needs { bloodql.db.Engines } {
-    if s.screen != .Queries || s.session == 0 || s.wants_query != 0 { return }
+    if s.screen != .Queries || s.session == 0 { return }
+    if s.wants_query != 0 {
+        tell(mut s, "The last run is still going")
+        if s.undone.take() is .Some(was) { let u = was; u.halts = s.wants_query; s.undone = .Some(move u) }
+        return
+    }
     s.fresh = false
     s.hint = .None
     let list: Vec<str> = []
@@ -196,9 +201,33 @@ fn go_on(mut s: State, failed: u64) -> bool needs { bloodql.db.Engines } {
 /// Whether the open database takes changes, and is really open.
 fn may_change(s: State) -> bool { match s.current { .Some(c) => c.access != .ReadOnly && s.session != 0 && !wants_password(s) && (s.problem == "" || s.has.schemas.len() + s.has.objects.len() > 0), .None => false } }
 
+/// Convex has no transaction for changes from outside, and a person knows that before the first one.
+const IN_STEPS: str = "Saved one by one. If one fails, those before it stay."
+
+/// Whether a mistake can leave some of these saved. `rows` is how many rows a single statement changes, when that is known.
+fn saves_in_steps(list: [str], rows: Option<u64>, on: Option<bloodql.connection.Connection>) -> bool {
+    let .Some(c) = on else { return false }
+    if !c.is_convex() || list.len == 0 { return false }
+    if list.len > 1 { return true }
+    if rows is .Some(n) { if n < 2 { return false } }
+    let t = bloodql.ddl.token(list[0], 0)
+    let first = std.text.lower(list[0][t.from..t.to])
+    first == "update" || first == "with"
+}
+
+/// Whether the open database is a deployment of Convex.
+fn on_convex(s: State) -> bool { match s.current { .Some(c) => c.is_convex(), .None => false } }
+
+/// Whether the script of this thing calls a function of Convex, so it is worth a query of its own.
+fn can_call(s: State, o: bloodql.catalog.Object) -> bool { on_convex(s) && (o.kind == "query" || o.kind == "mutation" || o.kind == "action" || o.kind == "cron") && script(s) != "" }
+
+/// Whether columns, indexes, names and the like can be changed from here.
+fn may_shape(s: State) -> bool { may_change(s) && lacks(s, .Shape) is .None }
+
 /// Writes a script for the open thing into a new query. Deleting asks right away.
 fn sketch(mut s: State, what: bloodql.objects.Sketch) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     if !may_change(s) { return }
+    if lacks(s, .Shape) is .Some(why) { if what != .NewTable { tell(mut s, why); return } }
     let kind = kind_of(s)
     let sql = if what == .NewTable {
         // Beside the open table, or in the first schema.
@@ -238,7 +267,7 @@ fn confirm_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let room = v.vp().h - 300.0
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
-        v.col("confirm", ui.Box { w: fixed(680.0), h: .Hug, style: panel }) { mut v =>
+        v.col("confirm", ui.Box { w: fixed(std.f32.min(680.0, s.win.w - 32.0)), h: .Hug, style: panel }) { mut v =>
             dialog(mut v)
             v.col("title", ui.Box { gap: 8.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 16.0 } }) { mut v =>
                 v.text("text", if s.running.len() == 1 { "Run this change?" } else { "Run these ${s.running.len()} statements?" }, title)
@@ -263,7 +292,7 @@ fn confirm_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             }
             rule(mut v, "foot-line", t.line)
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
-                if s.running.len() > 1 { v.text("together", if s.by_hand { "They run in the open transaction, up to the commit." } else { match kind_of(s) { .ClickHouse => "They run one after another. Those before a mistake stay.", .MySql => "Changes to rows are taken back together if one fails.", _ => "If one fails, nothing changes." } }, dim) }
+                if saves_in_steps(s.running, rows_so_far(s, 0), s.current) { v.text("together", IN_STEPS, dim) } else if s.running.len() > 1 { v.text("together", if s.by_hand { "They run in the open transaction, up to the commit." } else { match kind_of(s) { .ClickHouse => "They run one after another. Those before a mistake stay.", .MySql => "Changes to rows are taken back together if one fails.", _ => "If one fails, nothing changes." } }, dim) }
                 v.spacer("push", .Fill, fixed(1.0))
                 button(mut v, t, "cancel", "Cancel", false, .Close)
                 button(mut v, t, "run", "Run", true, .RunAnyway)

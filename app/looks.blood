@@ -14,7 +14,7 @@ fn read_formats(mut s: State, say: bool) needs { bloodql.db.Engines, std.sys.Fs 
 
 /// The name of the database for a format that is only for some of them.
 priv fn engine_name(s: State) -> str {
-    match kind_of(s) { .Postgres => "postgres", .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => if s.current is .Some(c) { if c.account != "" { "d1" } else { "sqlite" } } else { "sqlite" } }
+    match kind_of(s) { .Postgres => "postgres", .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => if s.current is .Some(c) { if c.is_convex() { "convex" } else if c.is_d1() { "d1" } else { "sqlite" } } else { "sqlite" } }
 }
 
 /// The formats of the folder that are for this connection.
@@ -47,17 +47,28 @@ priv fn own_file(s: State, column: str) -> Option<bloodql.formats.Own> {
 
 fn read_looks(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.looks = if habit_of(s) is .Some(h) { h.looks.clone() } else { [] }
-    for i in 0..s.grid.columns.len() { if format_of(s, i).shape != .Stored { dress(mut s, i) } }
+    dress_all(mut s)
 }
+
+/// Gives every column that has a format the room it needs.
+fn dress_all(mut s: State) needs { bloodql.db.Engines } { for i in 0..s.grid.columns.len() { if format_of(s, i).shape != .Stored { dress(mut s, i) } } }
 
 /// Gives a column the room its values need the way they are written now, and puts amounts and sizes on the right.
 priv fn dress(mut s: State, i: u64) needs { bloodql.db.Engines } {
     let f = format_of(s, i)
-    s.grid.right[i] = f.shape == .Money || f.shape == .Size || (f.shape == .Stored && bloodql.grid.is_number(s.grid.columns[i].kind))
+    let plain = f.shape == .Stored || (f.guessed && !any_shown(s, f, i, 60))
+    s.grid.right[i] = f.shape == .Money || f.shape == .Size || (plain && bloodql.grid.on_right(s.grid.columns[i].kind, s.grid.columns[i].name))
     // A width that somebody chose stays.
     if (i < s.grid.set.len() && s.grid.set[i]) || s.grid.rows == 0 { return }
     let head = (s.grid.columns[i].name.len().to_f32() * 7.6) + (s.grid.columns[i].kind.len().to_f32() * 7.2) + 40.0
-    s.grid.widths[i] = std.f32.clamp(std.f32.max(head, longest_seen(s, f, i, 60).to_f32() * 7.6 + (if s.grid.right[i] { 46.0 } else { 28.0 })), 80.0, 340.0)
+    s.grid.widths[i] = std.f32.clamp(std.f32.max(head, longest_seen(s, f, i, 60).to_f32() * 7.6 + (if s.grid.right[i] { 46.0 } else { 28.0 })), 80.0, bloodql.grid.WIDEST)
+}
+
+/// Whether a guess fits at least one of the first values, or nothing speaks against it.
+priv fn any_shown(s: State, f: bloodql.formats.Format, column: u64, rows: u64) -> bool needs { bloodql.db.Engines } {
+    let any = false
+    for row in 0..std.num.min<u64>(s.grid.rows, rows) { if bloodql.db.cell_start(s.grid.handle, row, column) is .Some(text) { if f.shown(text, "") is .Some(_) { return true }; any = true } }
+    !any
 }
 
 /// How many letters the longest of the first values has on screen.
@@ -80,7 +91,8 @@ fn chosen_look(s: State, name: str) -> Option<str> {
 /// The format of a column on screen. A format of a newer version, which says nothing here, leaves the value as it is stored.
 fn format_of(s: State, column: u64) -> bloodql.formats.Format {
     if column >= s.grid.columns.len() || s.screen == .Boards || reads_through(s, column) { return bloodql.formats.Format {} }
-    let name = column_name(s, column)
+    // A value a query worked out comes from no column, so it goes by the name it has in the answer.
+    let name = { let own = column_name(s, column); if own == "" { s.grid.columns[column].name.clone() } else { own } }
     if chosen_look(s, name) is .Some(look) { return look_in(s, look) }
     if own_for(s, name) is .Some(f) { return f.clone() }
     match field_of(s, column) { .Some(f) => bloodql.formats.usual(kind_of(s), f.name, f.kind), .None => bloodql.formats.usual(kind_of(s), name, s.grid.columns[column].kind) }
@@ -152,7 +164,7 @@ priv fn fits_here(s: State, column: u64, f: bloodql.formats.Format) -> bool need
 fn look_items(s: State, column: u64) -> Vec<Item> needs { bloodql.db.Engines } {
     let out: Vec<Item> = []
     if column >= s.grid.columns.len() { return out }
-    let now = format_of(s, column)
+    let now = bloodql.formats.Format { guessed: false, ..format_of(s, column) }
     let beside = currency_column(s)
     let money = bloodql.formats.Format { shape: .Money, digits: 2, beside: if beside == column_name(s, column) { "" } else { beside } }
     let time = bloodql.formats.Format { shape: .Time, per: unit_here(s, column) }
@@ -186,8 +198,11 @@ fn look_items(s: State, column: u64) -> Vec<Item> needs { bloodql.db.Engines } {
 /// Why a column cannot be edited, or nothing when it can. Bytes can be once they are written as a UUID.
 fn refused_here(s: State, column: u64, f: bloodql.catalog.Field) -> Option<str> {
     if format_of(s, column).shape == .Uuid && bloodql.edits.is_bytes(kind_of(s), f.kind) { return .None }
-    bloodql.edits.refused(kind_of(s), f.kind)
+    refused_as(s, f)
 }
+
+/// The same without the way it is shown. Convex keeps the type with every value, so a field without one of its own is fine there.
+fn refused_as(s: State, f: bloodql.catalog.Field) -> Option<str> { if on_convex(s) { .None } else { bloodql.edits.refused(kind_of(s), f.kind) } }
 
 /// What the database gets for a text that somebody typed or pasted into a column, or why it cannot be.
 fn stored_as(s: State, column: u64, row: u64, typed: str) -> str needs { bloodql.db.Engines } fails { bloodql.formats.Wrong } {
@@ -197,7 +212,7 @@ fn stored_as(s: State, column: u64, row: u64, typed: str) -> str needs { bloodql
     let bytes = bloodql.edits.is_bytes(kind_of(s), kind)
     // Bytes the way the database writes them stay as they are.
     if bytes { if bloodql.edits.bytes_literal(kind_of(s), kind, .Some(typed.clone())) is .Some(_) { return typed.clone() } }
-    f.read(kind_of(s), typed, currency_at(s, f, edit_at(s, row), row), bytes)?
+    f.read_for(kind_of(s), kind, typed, currency_at(s, f, edit_at(s, row), row))?
 }
 
 /// What stands in the field once somebody edits a value.

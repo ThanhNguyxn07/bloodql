@@ -1,4 +1,5 @@
 #include "hiding.h"
+#include "convex_id.h"
 #include "reading.h"
 
 #include <ctype.h>
@@ -198,7 +199,8 @@ bool personal_value(const char *p, size_t n, bool text) {
         if (isdigit((unsigned char)p[i])) digits[d++] = p[i];
         else if (!strchr(" -().+/", p[i]) || !p[i] || (p[i] == '+' && i)) { plain = false; break; }
     }
-    if (!plain) return is_iban(p, n);
+    // One id of Convex in a few hundred would pass for the number of a bank account.
+    if (!plain) return is_iban(p, n) && !convex_is_id(p, n);
     if (p[0] == '+') return d >= 8 && d <= 15;
     if (p[0] == '(') return d >= 9 && d <= 11;
     if (n == 11 && p[3] == '-' && p[6] == '-' && d == 9) return true;
@@ -639,7 +641,14 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     return why;
 }
 
+// Only Convex takes a call among those that speak like SQLite.
+static bool is_call(const char *sql, char engine) {
+    const char *p = over_space(sql, engine);
+    return engine == 's' && !strncasecmp(p, "call", 4) && !inner(p[4]);
+}
+
 const char *gives_away(const char *own, const char *sql, char engine) {
+    if (is_call(sql, engine)) return "Personal data is hidden here, and a function may give back any of it. Show the data first.";
     // MySQL runs what stands in these comments, or does not, depending on its version.
     if (engine == 'm' && (strstr(sql, "/*!") || strstr(sql, "/*M!"))) return SHOW_FIRST;
     const char *why = tells(own, sql, engine, false);

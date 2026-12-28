@@ -28,8 +28,10 @@ pub struct Edit {
     pub parts: Vec<Part> = []
     /// How many of the keys are worth naming to a person. Nothing means all of them.
     pub named: Option<u64> = .None
-    /// How ClickHouse changes and deletes rows of this table, and how large the table is, one on each line.
+    /// How ClickHouse changes and deletes rows of this table, and how large the table is, one on each line. For Convex it is `DOCUMENT`.
     pub store: str = ""
+    /// What a person calls the row, where its key is only a long row of letters. Nothing means by its key.
+    pub called: str = ""
 }
 
 /// Whether two rows are the same one.
@@ -234,6 +236,7 @@ pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> 
 
 /// A value of a statement as its column needs it, beside the statement or as bytes within it.
 priv fn mark_of(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
+    if value == .Some(UNSET.clone()) { return "unset()" }
     if value is .Some(_) { if bytes_literal(kind, column, value) is .Some(bytes) { return bytes } }
     as_column(kind, place(mut values, kind, value), column)
 }
@@ -276,6 +279,7 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         // Compared as text, since that is how it was read, and some types cannot be compared at all.
         // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
         let name = bloodql.catalog.name_in(kind, p.column)
+        if e.documents() { sql.push(" and shown($name) is ${if p.old == .Some(UNSET.clone()) { "unset()" } else { place(mut values, kind, p.old) }}"); continue }
         if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
         if bytes_literal(kind, p.kind, p.old) is .Some(bytes) { sql.push(" and $name ${match kind { .MySql => "<=>", .Sqlite => "is", .SqlServer => "=", _ => "is not distinct from" }} $bytes"); continue }
         let mark = place(mut values, kind, p.old)
@@ -337,10 +341,10 @@ pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statem
             // A key that changed is looked for by its new value.
             if all[n].part(k.column) is .Some(_) { continue }
             sql.push(if first { "" } else { " and " })
-            push_same(mut sql, mut values, kind, k, k.old)
+            push_same(mut sql, mut values, kind, k, k.old, all[n].documents())
             first = false
         }
-        for p in all[n].parts { sql.push(if first { "" } else { " and " }); push_same(mut sql, mut values, kind, p, p.new); first = false }
+        for p in all[n].parts { sql.push(if first { "" } else { " and " }); push_same(mut sql, mut values, kind, p, p.new, all[n].documents()); first = false }
         sql.push(close)
     }
     // The order of a union is up to the server.
@@ -350,11 +354,13 @@ pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statem
 }
 
 /// Compares the way a value was typed as well as the way it is shown.
-priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, p: Part, value: Option<str>) {
+priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, p: Part, value: Option<str>, document: bool) {
     let name = bloodql.catalog.name_in(kind, p.column)
+    if value == .Some(UNSET.clone()) { sql.push("shown($name) is unset()"); return }
     if value is .None { sql.push("$name is null"); return }
     if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push("$name = $bytes"); return }
     let mark = place(mut values, kind, value)
+    if document { sql.push("(shown($name) is $mark or $name is $mark)"); return }
     sql.push(match kind {
         .MySql => "(cast(cast($name as char) as binary) <=> cast($mark as binary) or $name <=> $mark)"
         .Sqlite => "(cast($name as text) is $mark or $name is $mark)"
@@ -395,6 +401,8 @@ test "ALL-05 one sure edit speaks for the others, and two that disagree say noth
     assert trace(.Remove, false, false) == .There && trace(.Change, false, false) == .Unclear
 }
 
+priv fn Edit.written(e: Edit, kind: bloodql.db.Kind, column: str, value: Option<str>) -> str { if e.documents() { document_literal(column, value) } else { literal_for(kind, column, value) } }
+
 /// The statement as a person would write it, for the review.
 pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
     let out = ""
@@ -409,7 +417,7 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
                     values.push(", ")
                 }
                 names.push(bloodql.catalog.name_in(kind, p.column))
-                values.push(literal_for(kind, p.kind, p.new))
+                values.push(e.written(kind, p.kind, p.new))
             }
             return "insert into ${e.path} ($names)\nvalues ($values);"
         }
@@ -417,7 +425,7 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
             out.push(if kind == .ClickHouse && !e.patches() { "alter table ${e.path} update " } else { "update ${e.path} set " })
             for i in 0..e.parts.len() {
                 if i > 0 { out.push(", ") }
-                out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${literal_for(kind, e.parts[i].kind, e.parts[i].new)}")
+                out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${e.written(kind, e.parts[i].kind, e.parts[i].new)}")
             }
         }
         .Remove => out.push(if kind == .ClickHouse && !e.marks() { "alter table ${e.path} delete" } else { "delete from ${e.path}" })
@@ -461,9 +469,19 @@ pub fn literal_for(kind: bloodql.db.Kind, column: str, value: Option<str>) -> st
     far
 }
 
-/// How a row is called in the review, such as `id 42`.
+/// Whether a key says nothing to a person, as made-up ids do.
+pub fn is_opaque(keys: [Part]) -> bool { keys.len == 1 && (keys[0].old ?? "").len() >= 16 }
+
+/// Columns that name a row, the best ones first.
+pub const NAMING: [str; 14] = ["name", "fullname", "displayname", "title", "label", "username", "email", "firstname", "subject", "slug", "sku", "code", "number", "reference"]
+
+/// Whether a column is this one, however its words are put together.
+pub fn is_naming(column: str, name: str) -> bool { std.text.replace(std.text.lower(column), "_", "") == name }
+
+/// How a row is called in the review, such as `id 42` or `Ana Moreau`.
 pub fn Edit.place(e: Edit) -> str {
     if e.act == .Add { return "new row" }
+    if e.called != "" { return e.called.clone() }
     let out = ""
     let most = if e.named is .Some(n) { if n > 0 { n } else { 2u64 } } else { e.keys.len() }
     for i in 0..e.keys.len() {
@@ -590,4 +608,17 @@ test "ROWS-03 values a column cannot hold are refused at once" {
     assert refused(.Postgres, "bytea") is .Some(_)
     assert refused(.Sqlite, "") is .Some(_)
     assert refused(.Sqlite, "text") is .None
+}
+
+test "EDIT-19 a row is called by its name where the key says nothing" {
+    let long: Vec<Part> = [Part { column: "_id", old: .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40") }]
+    assert is_opaque(long) && !is_opaque(key("42")) && !is_opaque([])
+    assert is_naming("fullName", "fullname") && is_naming("Full_Name", "fullname") && !is_naming("nameless", "name")
+    let e = Edit { connection: "c", path: "t", table: "people", act: .Change, keys: move long }
+    assert e.place() == "_id jd76jnmyx7t9f0h8wht11sd78n8mwd40"
+    e.called = "Ana Moreau"
+    assert e.place() == "Ana Moreau"
+    // The name is only for people. The row is still found by its key.
+    e.act = .Remove
+    assert e.statement(.Sqlite).values[0] == .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40")
 }

@@ -59,10 +59,18 @@ typedef struct Result {
     // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
     struct Flow *flow;
     bool raw;
+    // The rows are documents of Convex, where a field may hold anything. Their values are written so that each says what it is,
+    // such as 5n, "5" and [1], and the next one may be a field that is not there.
+    bool documents, lacks;
+    // What the columns are really called, where SQL needs another name to tell `Name` from `name`. Null for all others.
+    char **called;
     // Texts in quotes are left out of every value. With 2 those in double quotes are texts as well.
     uint8_t blurs;
     // How many bytes a file got.
     uint64_t written;
+    // How many documents of Convex came for this answer, and whether Convex had to look through a table without an index.
+    uint64_t looked;
+    bool sifted;
     // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.
     const char *hides;
     uint8_t *veiled;
@@ -72,6 +80,8 @@ typedef struct {
     const char *sql;
     uint32_t params;
     const char **values;
+    // How long each of them is, since a text can have a zero byte inside.
+    uint32_t *sizes;
     // How many rows this statement must change, or -1 when it does not matter.
     int64_t expected;
 } Statement;
@@ -117,6 +127,8 @@ typedef struct {
     const char *title;
     // What it was sent stays, because no transaction can be kept open for more than one journey.
     bool lasting;
+    // It can run changes and take them back, or hold them back, so that a trial changes nothing.
+    bool tries;
 } Engine;
 
 struct Session {
@@ -130,6 +142,8 @@ struct Session {
     // Personal data stays hidden, with these names of a person's own, or null.
     char *hides;
     bool always;
+    // An agent or the assistant reads here, so what may be a key stays away from it.
+    bool agent;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
     // The SSH servers on the way to that one, with commas between, and the socket of the agent that has the keys, or null.
@@ -187,20 +201,26 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
 
 // Something a server said beside its answer. `level` is i for a remark, w for a warning and d for a detail.
 void session_note(Session *s, char level, const char *text);
+// The same for words of our own, which hold nothing personal and may not get lost.
+void session_signal(Session *s, char level, const char *text);
 // The number of the window that is at work.
 uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */
 void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
+// Says what a column is really called, when SQL has another name for it.
+void result_called(Result *r, uint32_t column, const char *name);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
+// A null for a value that is not there at all, which some databases tell from a null.
+void result_absent(Result *r);
 /// Two signs for every byte, without an end. Pictures have millions of them.
 void hex_of(char *to, const void *from, size_t n);
 // The first value of an answer as a whole number. Values have no end mark, only a length.

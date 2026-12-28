@@ -259,10 +259,11 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
 
 /// The statement the caret is in. It reaches to the semicolon after it, or the end.
 priv fn around(text: str, caret: u64, kind: bloodql.db.Kind) -> (u64, u64) {
+    let script = bloodql.script.holds(text, kind)
     let start = 0u64
     let i = 0u64
     while i < text.len() {
-        let p = bloodql.editor.rough(text, i, kind)
+        let p = bloodql.editor.known_piece(text, i, kind, script)
         i = p.to
         if p.part == .Plain && text.byte(p.from) == ';' { if p.from >= caret { return (start, p.from) } else { start = p.to } }
     }
@@ -270,9 +271,10 @@ priv fn around(text: str, caret: u64, kind: bloodql.db.Kind) -> (u64, u64) {
 }
 
 priv fn in_comment(sql: str, here: u64, kind: bloodql.db.Kind) -> bool {
+    let script = bloodql.script.holds(sql, kind)
     let i = 0u64
     while i < here {
-        let p = bloodql.editor.rough(sql, i, kind)
+        let p = bloodql.editor.known_piece(sql, i, kind, script)
         if p.part == .Comment && p.from < here && (here < p.to || (here == p.to && (p.to == sql.len() || sql.byte(p.from) == '-'))) { return true }
         i = p.to
     }
@@ -305,7 +307,14 @@ priv fn joins(kind: bloodql.db.Kind, d: bloodql.diagram.Diagram, read: [Source],
                 let all_of_it = bloodql.diagram.together(d, i)
                 if all_of_it[0] != i { continue }
                 let parts: Vec<str> = []
-                for k in all_of_it { let o = d.links[k]; parts.push("${owner_of(kind, read[from], d.nodes[o.from].fields[o.field].name)} = ${owner_of(kind, read[to], d.nodes[o.to].fields[o.target].name)}") }
+                // An id inside a list has a long condition, so it goes by its place there.
+                if l.how > 0 {
+                    let place = "${if read[from].alias != "" { read[from].alias } else { read[from].table }}.${bloodql.diagram.end_name(d, l)} = ${owner_of(kind, read[to], d.nodes[l.to].fields[l.target].name)}"
+                    let text = bloodql.diagram.joins_on(d, l, owner_of(kind, read[from], d.nodes[l.from].fields[l.field].name), owner_of(kind, read[to], d.nodes[l.to].fields[l.target].name))
+                    add(mut found, typed, 0, Item { name: move place, text: move text, about: "id inside", sort: .Join })
+                    continue
+                }
+                for k in all_of_it { let o = d.links[k]; parts.push(bloodql.diagram.joins_on(d, o, owner_of(kind, read[from], d.nodes[o.from].fields[o.field].name), owner_of(kind, read[to], d.nodes[o.to].fields[o.target].name))) }
                 let whole = std.text.join(parts, " and ")
                 add(mut found, typed, 0, Item { name: whole.clone(), text: whole.clone(), sort: .Join })
             }
@@ -387,7 +396,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
                 need = .Sign
             }
             .Sign => {
-                if word == "is" { need = .Null } else if word == "in" { need = .List } else if word == "between" { need = .Value; pair = true } else if word == "like" || word == "ilike" || (w.part == .Plain && (w.text.byte(0) == '=' || w.text.byte(0) == '<' || w.text.byte(0) == '>' || w.text.byte(0) == '!' || w.text.byte(0) == '~')) { need = .Value } else if word == "and" || word == "or" { need = .Column }
+                if word == "is" { need = .Null } else if word == "in" { need = .List } else if word == "between" { need = .Value; pair = true } else if word == "like" || word == "ilike" || word == "match" || (w.part == .Plain && (w.text.byte(0) == '=' || w.text.byte(0) == '<' || w.text.byte(0) == '>' || w.text.byte(0) == '!' || w.text.byte(0) == '~')) { need = .Value } else if word == "and" || word == "or" { need = .Column }
             }
             .Null => if word != "not" { need = .Join }
             .List => if w.text == "(" { need = .Value; list = true }
@@ -414,7 +423,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
 }
 
 /// What fits at that place of a filter. `values` are the ones that are known of its column, as they are written in SQL and as they are shown.
-pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool) -> Offer {
+pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool, document: bool = false) -> Offer {
     let empty = Offer { from: at.from }
     let found: Vec<Found> = []
     // Nobody is interrupted before they have started, or after a condition that is complete.
@@ -444,11 +453,16 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
             }
             if which == .Text && (kind == .Postgres || kind == .ClickHouse) { signs.push(("ilike", "the same, in any case")) }
             if !vague && (which == .Text || which == .Number || which == .Other) { signs.push(("in (", "one of several")) }
+            if at.column is .Some(k) { if columns[k].finds { signs.push(("match", "has the words")) } }
             signs.push(("is null", "has no value"))
             signs.push(("is not null", "has a value"))
+            if document { signs.push(("is unset()", "is missing")); signs.push(("is not unset()", "is there")) }
             for (sign, about) in signs { if at.typed == "" || std.text.starts_with(sign, at.typed) { add(mut found, "", 0, Item { name: sign.clone(), text: sign.clone(), about: about.clone(), sort: .Keyword }) } }
         }
-        .Null => for word in ["null", "not null"] { if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) } }
+        .Null => for word in ["null", "not null", "unset()", "not unset()"] {
+            if !document && std.text.contains(word, "unset") { continue }
+            if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) }
+        }
         .List => if at.typed == "" { add(mut found, "", 0, Item { name: "(", text: "(", sort: .Keyword }) }
         .Value => {
             for (sql, shown) in values { if std.text.starts_with(std.text.lower(shown), at.typed) { add(mut found, "", 0, Item { name: shown.clone(), text: sql.clone(), about: "in this table" }) } }
@@ -456,6 +470,8 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
                 let words: Vec<(str, str)> = match which {
                     .Truth => if bits { [("1", "yes"), ("0", "no")] } else { [("true", "yes"), ("false", "no")] }
                     .Day | .Moment => match kind {
+                        // Convex keeps a time as milliseconds since 1970.
+                        .Sqlite if document => [("unixepoch('now', 'start of day') * 1000", "today"), ("unixepoch('now', '-7 days') * 1000", "a week ago"), ("unixepoch('now', '-1 month') * 1000", "a month ago")]
                         .Sqlite => [("date('now')", "today"), ("date('now', '-7 days')", "a week ago"), ("date('now', '-1 month')", "a month ago")]
                         .ClickHouse => [("today()", "today"), ("today() - 7", "a week ago"), ("now() - interval 1 month", "a month ago")]
                         .SqlServer => [("cast(getdate() as date)", "today"), ("dateadd(day, -7, cast(getdate() as date))", "a week ago"), ("dateadd(month, -1, getdate())", "a month ago")]
@@ -635,4 +651,15 @@ test "COMPLETE-08 a filter that is complete is left alone, and the next conditio
     assert sieved(.Postgres, "total between 1 and 5 and st|", false, 9) == "status, customer_id"
     assert sieved(.Postgres, "lower(status) = |", false, 1) == "'new'"
     assert sieved(.Postgres, "st| and id > 5", false, 9) == "status, customer_id"
+}
+
+test "CONVEX-41 a join along an id inside a list goes by its place there" {
+    let (d, has) = shop()
+    d.deep.push(bloodql.diagram.Deep { label: "total[].customer", joins: "{to} in (select value ->> '$$.customer' from json_each({from}))" })
+    d.links.push(bloodql.diagram.Link { from: 1, field: 2, to: 0, target: 0, how: 1 })
+    let text = "select * from orders o join customers c on "
+    let o = at(.Sqlite, text, text.len(), d, has, true, [])
+    assert o.items[0].text == "o.customer_id = c.id" && o.items[0].about == ""
+    assert o.items[1].name == "o.total[].customer = c.id" && o.items[1].about == "id inside"
+    assert o.items[1].text == "c.id in (select value ->> '$$.customer' from json_each(o.total))"
 }

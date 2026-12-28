@@ -208,7 +208,7 @@ priv fn asker_think(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std
     let m = asks_model(s)
     if s.asker.talk.system == "" {
         let engine = kind_of(s).name()
-        s.asker.talk.system = bloodql.asking.system(engine, "", asker_sees(s))
+        s.asker.talk.system = bloodql.asking.system(engine, "", if on_convex(s) { bloodql.connection.SPEAKS.clone() } else { "" }, asker_sees(s))
     }
     let upto = s.asker.talk.turns.len()
     let text = bloodql.asking.body(s.asker.talk, m, upto)
@@ -321,7 +321,7 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
                     if o.form == .Other || bloodql.asking.hides_table(hidden, o.schema, o.name) { continue }
                     if std.text.lower("${o.schema}.${o.name}") == name || (found is .None && std.text.lower(o.name) == name) { found = .Some(k) }
                 }
-                if found is .Some(k) { e.tables.push(s.has.objects[k].clone()); e.list.push(bloodql.catalog.inside_statement(kind, s.has.objects[k], on_d1(s))) } else { e.got.push("There is nothing called $name.\n") }
+                if found is .Some(k) { e.tables.push(s.has.objects[k].clone()); e.list.push(bloodql.catalog.inside_statement(kind, s.has.objects[k], side_of(s))) } else { e.got.push("There is nothing called $name.\n") }
             }
             if e.list.len() == 0 { call_done(mut s, i, if e.got == "" { "Say which tables." } else { e.got.clone() }, true); return true }
             errand_go(mut s, move e)
@@ -417,7 +417,7 @@ priv fn asker_session(mut s: State) -> u64 needs { bloodql.db.Engines } {
     if s.asker.data != 0 && s.asker.veil == veil { return s.asker.data }
     if s.asker.data != 0 { bloodql.db.Engines.close(s.asker.data) }
     s.asker.data = one.open(known_password(s, one.id))
-    if veil != "" && s.asker.data != 0 { bloodql.db.Engines.hide(s.asker.data, 2, veil) }
+    if s.asker.data != 0 { bloodql.db.Engines.hide(s.asker.data, if veil == "" { 4 } else { 6 }, veil) }
     s.asker.veil = move veil
     s.asker.data
 }
@@ -497,7 +497,7 @@ fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
             e.got.push("\n")
         }
         "explain_query" => {
-            e.got = match plan_of(done, kind) { .Some(p) => bloodql.asking.without_values("${plan_text(p)}${tips_text(kind, p, sql)}", sql, s.map.whole), .None => rows_plain(done) }
+            e.got = match plan_of(done, kind) { .Some(p) => bloodql.asking.without_values("${plan_text(p)}${tips_text(kind, p, sql, on_convex(s))}", sql, s.map.whole), .None => rows_plain(done) }
         }
         "read_rows" => {
             e.got = rows_plain(done)

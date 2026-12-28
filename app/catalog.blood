@@ -22,7 +22,15 @@ pub struct Object {
     pub rows: Option<u64> = .None
     /// How the database finds it again.
     pub id: str = ""
+    /// What all ids of a table of Convex begin with, or zero.
+    pub number: u64 = 0
+    /// Whether the code of a Convex project makes it, so nobody can delete it from outside.
+    pub planned: bool = false
 }
+
+/// Who keeps a database that speaks like SQLite: a file of its own, or one of the services.
+@derive(Copy, Eq, Show)
+pub enum Side { Own, D1, Convex }
 
 /// Everything in a database, in the order it is shown. Schemas are listed even when they are empty.
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] }
@@ -31,7 +39,8 @@ pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] 
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str
     /// Why the database cannot change this column, or nothing when it can.
     pub fixed: str = ""
-    /// How ClickHouse changes and deletes rows of this table, and how large the table is.
+    /// How ClickHouse changes and deletes rows of this table, and how large the table is. Convex says `gaps` when a field may be left
+    /// out, and `nulls` when it may hold null.
     pub store: str = ""
     /// Where the table it links to is, and the column there.
     pub link_schema: str = ""
@@ -41,6 +50,8 @@ pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary
     /// Whether the database writes something here by itself. `d` is a default, and `g` is worked out and takes no value. SQL Server
     /// numbers `n`, which takes a number from an import and from nothing else.
     pub filled: str = ""
+    /// What the database itself calls it, where that is not the name of the column, as with `name` beside `Name` in Convex.
+    pub called: str = ""
 }
 
 /// A name written so the database reads it exactly as it is.
@@ -79,7 +90,8 @@ pub fn Object.path(t: Object, kind: bloodql.db.Kind) -> str {
 
 /// The question that lists everything. Its columns are the schema, the heading, `t` for a table or `v`
 /// for a view, the kind, the name, the detail, the number of rows and the id.
-pub fn contents_sql(kind: bloodql.db.Kind) -> str {
+pub fn contents_sql(kind: bloodql.db.Kind, side: Side = .Own) -> str {
+    if side == .Convex { return CONVEX_OBJECTS.clone() }
     match kind {
         .Sqlite => SQLITE_OBJECTS.clone()
         .MySql => MYSQL_OBJECTS.clone()
@@ -90,7 +102,8 @@ pub fn contents_sql(kind: bloodql.db.Kind) -> str {
 }
 
 /// Lists that not every user may read. Each is asked for by itself, and left out when it is refused.
-pub fn guarded_sql(kind: bloodql.db.Kind) -> Vec<str> {
+pub fn guarded_sql(kind: bloodql.db.Kind, side: Side = .Own) -> Vec<str> {
+    if side == .Convex { return [CONVEX_FUNCTIONS.clone(), CONVEX_CRONS.clone()] }
     if kind == .ClickHouse { [CLICKHOUSE_ACCESS.clone(), CLICKHOUSE_COLLECTIONS.clone()] } else { [] }
 }
 
@@ -116,6 +129,8 @@ pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines }
             detail: bloodql.db.cell(result, r, 5) ?? ""
             rows: estimate
             id: bloodql.db.cell(result, r, 7) ?? ""
+            number: std.num.parse_u64(bloodql.db.cell(result, r, 8) ?? "0") catch { _ => 0u64 },
+            planned: (bloodql.db.cell(result, r, 9) ?? "") == "1"
         })
     }
     out
@@ -125,11 +140,12 @@ pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines }
 pub struct Fact { pub section: str, pub name: str, pub kind: str, pub detail: str, pub value: str, pub note: str }
 
 /// The question that says all there is to know about one thing. The last row holds its script.
-pub fn inside_statement(kind: bloodql.db.Kind, o: Object, cloud: bool) -> bloodql.db.Statement { let one = inside_sql(kind, o, cloud); one.ours = true; one }
+pub fn inside_statement(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql.db.Statement { let one = inside_sql(kind, o, side); one.ours = true; one }
 
-priv fn inside_sql(kind: bloodql.db.Kind, o: Object, cloud: bool) -> bloodql.db.Statement {
+priv fn inside_sql(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql.db.Statement {
+    if side == .Convex { return convex_inside(o) }
     match kind {
-        .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if cloud { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
+        .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if side == .D1 { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
         .ClickHouse => clickhouse_inside(o)
         .SqlServer => sqlserver_inside(o)
@@ -379,8 +395,16 @@ priv fn fits(o: Object, lower: str, columns: std.Map<str, str>) -> bool { found(
 
 /// The question that lists one table's columns, with the table's name passed beside it.
 /// With `soon` the columns also come while somebody changes the table, and hidden ones are among them then.
-pub fn fields_statement(kind: bloodql.db.Kind, t: Object, soon: bool = false) -> bloodql.db.Statement {
-    let one = if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
+/// The same before rows leave for another database. A table of Convex without a schema is read to its end first, so that no
+/// field is left behind that only few documents have.
+pub fn whole_fields_statement(kind: bloodql.db.Kind, t: Object, side: Side) -> bloodql.db.Statement {
+    let one = fields_statement(kind, t, false, side)
+    if side == .Convex { one.sql = std.text.replace(one.sql, "from _convex_fields f", "from _convex_every_field f"); one.sql = std.text.replace(one.sql, "order by f.rowid", "order by f.place") }
+    one
+}
+
+pub fn fields_statement(kind: bloodql.db.Kind, t: Object, soon: bool = false, side: Side = .Own) -> bloodql.db.Statement {
+    let one = if side == .Convex { bloodql.db.Statement { sql: "$CONVEX_FIELDS and f.tbl = ?1 order by f.rowid", values: [.Some(t.name.clone())] } } else if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
     one.ours = true
     one
 }
@@ -404,7 +428,8 @@ priv fn sqlite_field(of: str) -> str {
 }
 
 /// The columns of all tables of a SQLite database, with the name of the table behind each. With very many tables nothing comes.
-pub fn every_field_statement() -> bloodql.db.Statement {
+pub fn every_field_statement(side: Side = .D1) -> bloodql.db.Statement {
+    if side == .Convex { return bloodql.db.Statement.ours("$CONVEX_FIELDS and (select count(*) from _convex_tables) <= 300 order by f.rowid") }
     bloodql.db.Statement.ours("select ${sqlite_field("t.name")}, t.name from pragma_table_list t, pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite^_%' escape '^' and t.name not like '^_cf^_%' escape '^' and (select count(*) from sqlite_schema where type = 'table') <= 300 order by t.name, c.cid")
 }
 
@@ -478,6 +503,7 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
             link_column: bloodql.db.cell(result, r, 8) ?? ""
             number: std.num.parse_u32(bloodql.db.cell(result, r, 9) ?? "0") catch { _ => 0 }
             filled: bloodql.db.cell(result, r, 10) ?? ""
+            called: { let own = bloodql.db.cell(result, r, 12) ?? ""; if own == (bloodql.db.cell(result, r, 0) ?? "") { "" } else { move own } }
         })
     }
     out

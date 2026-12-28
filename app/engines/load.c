@@ -34,7 +34,7 @@ static int by_line(const void *a, const void *b) {
 
 // ---- values, the way each server takes them
 
-enum { AS_NULL, AS_TEXT, AS_BYTES, AS_NUMBER, AS_LIST };
+enum { AS_NULL = LOAD_NULL, AS_TEXT = LOAD_TEXT, AS_BYTES = LOAD_BYTES, AS_NUMBER = LOAD_NUMBER, AS_LIST = LOAD_LIST };
 
 static void escaped(Buf *o, const char *p, size_t n) {
     buf_room(o, n * 2 + 1);
@@ -62,6 +62,7 @@ static void hex(Buf *o, const char *p, size_t n) {
 
 static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     Buf *o = &l->rows;
+    if (l->way->put) { l->way->put(l, at, as, p, n); return; }
     if (l->engine == 's') {
         // SQLite gets the values themselves, so they are only kept until then.
         uint8_t head[9] = { (uint8_t)as };
@@ -165,7 +166,7 @@ static int nibble(char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 
 
 static uint64_t letters_in(const char *p, size_t n) { uint64_t k = 0; for (size_t i = 0; i < n; i++) k += ((uint8_t)p[i] & 0xC0) != 0x80; return k; }
 
-static bool good_letters(const uint8_t *p, size_t n) {
+bool good_letters(const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n;) {
         if (p[i] < 0x80) { i++; continue; }
         int more = p[i] >= 0xC2 && p[i] < 0xE0 ? 1 : p[i] >= 0xE0 && p[i] < 0xF0 ? 2 : p[i] >= 0xF0 && p[i] < 0xF5 ? 3 : 0;
@@ -244,12 +245,17 @@ static bool widens(const Load *l, const Target *t) { return l->engine == 't' && 
 
 // Writes one value down for the server, or says why it does not fit.
 static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, char *why, size_t room) {
+    if (l->way->fit) {
+        bool mine;
+        const char *no = l->way->fit(l, at, t, c, &mine, why, room);
+        if (no || mine) return no;
+    }
     Source *s = l->src;
     bool json = s->form == FORM_JSON || s->form == FORM_LINES, text = t->kind == KIND_TEXT;
     const char *p = c ? c->data : "";
     size_t n = c ? c->len : 0;
     bool null = !c || c->null;
-    if (!null && !text && t->kind != KIND_BYTES) {
+    if (!null && !text && t->kind != KIND_BYTES && !(t->kind == KIND_JSON && json && !c->raw && t->order == TEXT_IS_TEXT)) {
         while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
         while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
         null = n == 0;
@@ -367,7 +373,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         }
         case KIND_JSON:
             if (json && c->raw) { put(l, at, AS_TEXT, p, n); return NULL; }
-            if (is_json(p, n) && (!json || *p == '{' || *p == '[')) { put(l, at, AS_TEXT, p, n); return NULL; }
+            if (is_json(p, n) && (!json || ((*p == '{' || *p == '[') && t->order != TEXT_IS_TEXT))) { put(l, at, AS_TEXT, p, n); return NULL; }
             if (!json) return "This is not JSON.";
             l->space.len = 0;
             json_text(&l->space, c->data, c->len);
@@ -447,6 +453,13 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
+// Whether a server refused a row because its key is there already. Each has a code of its own for that.
+static bool is_clash(const Result *r) {
+    static const char *const codes[] = { "23505", "1062", "1586", "2627", "2601", "1555", "2067" };
+    for (size_t i = 0; r->code && i < sizeof codes / sizeof *codes; i++) if (!strcmp(r->code, codes[i])) return true;
+    return false;
+}
+
 // Sends what is held. False when nothing more should follow, with the reason in the answer.
 static bool flush(Load *l) {
     Session *s = l->s;
@@ -463,8 +476,9 @@ static bool flush(Load *l) {
         l->fault = -1;
         l->fatal = false;
         if (l->way->send(s, l, l->r)) {
+            // It may have taken fewer than it was offered.
             l->in += l->many;
-            at = end;
+            at += l->many;
             l->window = l->window < l->way->rows / 8 ? l->window * 8 : l->way->rows;
             s->seen_rows = l->in;
             continue;
@@ -485,6 +499,7 @@ static bool flush(Load *l) {
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
         bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
+        l->clash |= is_clash(r);
         result_forget(r);
         l->gone[which] = 1;
         l->refused = true;
@@ -694,6 +709,7 @@ Source *source_from(const Statement *st) {
     s->form = number(st->values[0]);
     s->apart = (char)number(st->values[1]);
     s->bare = number(st->values[2]) == 1;
+    s->exact = number(st->values[2]) == 2;
     s->comma = number(st->values[3]) == 1;
     s->code = (int)number(st->values[4]);
     s->sheet = copy_text(st->values[5]);
@@ -744,6 +760,7 @@ static void widen_request(const Request *q, Statement *list, const char **values
     }
     list[0].sql = own->data;
     list[2].values = values;
+    list[2].sizes = NULL;
     *out = *q;
     out->list = list;
 }
@@ -777,11 +794,13 @@ static bool load_once(Session *s, Request *q, Result *r) {
     if (!ok) { result_fail(r, said->status, said->error); r->code = copy_text(said->code); }
     result_drop(said);
     if (!ok) return true;
+    // A stop right behind a good answer closes the line of a service.
+    if (!s->conn) { result_fail(r, BQL_CANCELLED, "Stopped."); return true; }
 
     Load *l = calloc(1, sizeof *l);
     if (!l) abort();
     l->way = s->engine->loader;
-    l->engine = s->engine->speaks;
+    l->engine = l->way->as ? l->way->as : s->engine->speaks;
     l->s = s; l->q = q; l->r = r;
     l->before = q->list[0].sql;
     l->undo = q->list[1].sql;
@@ -814,11 +833,16 @@ static bool load_once(Session *s, Request *q, Result *r) {
         for (uint32_t i = 0; i < names; i++) l->src->names[i] = copy_text(q->list[3].values[PLACE_VALUES + i]);
     }
     // Earlier batches cannot be taken back, so every value is tried before the first one goes in.
-    bool fine = true;
-    if (!l->skip && lasting(l)) {
+    bool fine = !l->way->know || l->way->know(s, l, r);
+    if (fine && ((!l->skip && lasting(l)) || l->ahead)) {
         l->trying = true;
-        fine = read_all(l) && !l->bad_rows && !s->cancelled;
+        fine = read_all(l) && (l->skip || !l->bad_rows) && !s->cancelled;
         l->trying = false;
+        // The rows that stay out are found and told once more.
+        if (l->skip) {
+            for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
+            l->bads = l->bad_rows = 0;
+        }
     }
     if (fine && l->way->begin(s, l, r)) {
         bool read = read_all(l);
@@ -829,6 +853,7 @@ static bool load_once(Session *s, Request *q, Result *r) {
         if (keep) r->affected = l->in;
         if (l->there != THERE_COUNT) fine = keep;
     } else fine = false;
+    if (l->way->over) l->way->over(l);
     if (l->src->problem) {
         char why[600];
         snprintf(why, sizeof why, l->src->line > 1 && !is_cross(l->src->path) ? "Line %llu. %s" : "%.0llu%s", l->src->line > 1 && !is_cross(l->src->path) ? (unsigned long long)l->src->line : 0ull, l->src->problem);
@@ -843,7 +868,8 @@ static bool load_once(Session *s, Request *q, Result *r) {
         else snprintf(why, sizeof why, "%llu %s not fit, so nothing was %s.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do", is_cross(l->src->path) ? "copied" : "imported");
         result_fail(r, BQL_ERROR, why);
         free(r->code);
-        r->code = copy_text("rows");
+        // Rows that do not fit are one thing, and a table that has them already is another.
+        r->code = copy_text(l->clash && !*l->before ? "there" : "rows");
     }
     if (!fine) r->affected = 0;
     // Without a way back, what is in stays in, and that has to be said.
