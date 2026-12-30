@@ -641,7 +641,7 @@ def talking(display, mouse, system, env):
         time.sleep(0.7)
         return model.got[before:]
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
@@ -661,7 +661,7 @@ def talking(display, mouse, system, env):
     os.chmod(f"{home}/bin/secret-tool", 0o755)
     display.env.update(PATH=f"{home}/bin:{display.env['PATH']}", PGPASSWORD=lab.PASSWORD)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nassistant = "ask"\nassistant_hides = "payroll, patients.ssn"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_talk"\nuser = "postgres"\nencryption = "required"\n')
 
     def settings(maker):
         with open(f"{home}/settings.toml", "w") as f:
@@ -2051,7 +2051,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "The buttons stay in their place while a test says how it went", nowhere.area(440, 620, 1000, 665) == still.area(440, 620, 1000, 665))
         click(873, 377)
         click(720, 459)
-        write("socks5://ana@127.0.0.1:56512")
+        write("socks5://ana@127.0.0.1:56542")
         closed = test("network-no-password")
         click(720, 532)
         write(proxies.PASSWORD)
@@ -2076,7 +2076,7 @@ def network_page(display, mouse, system, env):
         confirm("NET-08", "It opens through the proxy with what was typed", here >= 1, here)
         with open(file) as f:
             text = f.read()
-        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56512"' in text and 'server_name = "localhost"' in text, text)
+        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56542"' in text and 'server_name = "localhost"' in text, text)
         confirm("NET-08", "The app is still running", run.alive())
 
 
@@ -5723,7 +5723,7 @@ def backing(display, mouse, system, env):
         key("Return")
         time.sleep(0.6)
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
@@ -5749,7 +5749,7 @@ def backing(display, mouse, system, env):
             return str(e)
 
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[backups.newest()][0]}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
         f.write(f'[[connection]]\nid = "b"\nname = "shop file"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{shop}"\n')
         f.write(f'[[connection]]\nid = "c"\nname = "closed file"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{shop}"\n')
     display.env["PGPASSWORD"] = lab.PASSWORD
@@ -10185,6 +10185,51 @@ def pressed_once(display, mouse, system, env):
         h.close()
 
 
+def lists_in_front(display, mouse, system, env):
+    """What a window lets choose from opens in front of it. Clicked with the mouse, since a list behind it can still be reached by keys."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "front.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+
+    def click(name):
+        found = next((n for n in h.tree() if n["name"] == name and n["role"] != "label"), None)
+        if found is None:
+            return False
+        x, y, w, tall = found["box"]
+        mouse.click(int(x + w / 2), int(y + tall / 2))
+        time.sleep(0.6)
+        return True
+
+    try:
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("notes")
+            h.press("Hands, Local")
+            h.sees("Edit Hands")
+            h.press("Edit Hands")
+            h.sees("Test connection")
+            opened = click("Colour, None")
+            h.look("front-colours")
+            chosen = click("Green")
+            confirm("CONN-37", "A colour is clicked in the list of the form", opened and chosen and "Colour, Green" in h.words(), h.words()[-400:])
+            click("Colour, Green")
+            subprocess.run(["wtype", "-s", "100", "-k", "Escape"], env=display.env, check=True)
+            time.sleep(0.4)
+            confirm("CONN-37", "Escape closes the list and leaves the form", "Orange" not in h.words() and "Test connection" in h.words(), h.words()[-400:])
+            click("Save")
+            time.sleep(0.6)
+            with open(os.path.join(h.home, "connections.toml")) as f:
+                kept = f.read()
+            confirm("CONN-37", "Save keeps the colour", 'color = "green"' in kept and run.alive(), kept)
+    finally:
+        h.close()
+
+
 def page_is_kept(display, mouse, system, env):
     """Somebody chooses a table and goes to Queries while the database still opens. The table was made anew since last time."""
     h = Hands(display, mouse, "window_page_test")
@@ -13379,7 +13424,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),
