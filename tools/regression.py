@@ -17,7 +17,7 @@ REPORT = os.path.join(ROOT, "build", "regression")
 ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RING-04", "RENEW-19", "RENEW-24", "INSTALL-01", "INSTALL-02", "INSTALL-03", "INSTALL-05", "INSTALL-06"}
 # These run once for every version of SQL Server in the lab.
 SQLSERVER = ("app/sqlserver_tests.blood", "app/sqlserver_catalog_tests.blood", "app/sqlserver_safety_tests.blood", "app/tsql_tests.blood")
-ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
+ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood", "app/server_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 
@@ -134,6 +134,25 @@ def schedule_checks():
             # A script that broke off halfway has not passed.
             if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
                 out.append((first, f"{path} ran to its end", False, log))
+    return out
+
+
+def mariadb_checks():
+    """Files, copies and backups once more, with the oldest and the newest MariaDB in the place of MySQL."""
+    tools = ["files", "backing", "linking", "arriving", "crossing", "several"]
+    out = []
+
+    def one(asked):
+        server, tool = asked
+        return server, tool, run(sys.executable, f"tools/{tool}.py", env={**os.environ, "BLOODQL_LAB_MY": server})  # The one about types asks MySQL as well.
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for server, tool, ran in pool.map(one, [(server, tool) for server in ("ma131", "ma106") for tool in tools] + [("my84", "maria_kinds")]):
+            told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
+            log = ran.stdout + ran.stderr
+            out += [(name, title if server == "my84" else f"{title}, with {server}", state == "pass", log) for name, state, title in told]
+            if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
+                out.append(("MARIA-08", f"tools/{tool}.py ran to its end with {server}", False, log))
     return out
 
 
@@ -339,7 +358,7 @@ def files_with_tests():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg94", "pg95", "pg96", "pg10", "pg11", "pg12", "pg13", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26", "tr484")
+    lab = run("bin/lab", "up", "pg94", "pg95", "pg96", "pg10", "pg11", "pg12", "pg13", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ma106", "ma1011", "ma114", "ma118", "ma131", "ch24", "ch26", "tr484")
     results = []
     files = files_with_tests()
 
@@ -404,6 +423,7 @@ def main():
     setup += changed_files()
     setup += speed_checks()
     setup += schedule_checks()
+    setup += mariadb_checks()
     # After the program is built again, because some of it asks the program.
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         for some in [pool.submit(sqlserver_checks), pool.submit(convex_checks)]:

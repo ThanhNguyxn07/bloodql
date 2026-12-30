@@ -113,7 +113,7 @@ pub enum Msg {
     /// One search for everything, and scrolling the list on the left to what is open.
     Hunt(HuntDo), InList
     Menu { about: Subject, x: f32, y: f32 }, MenuPick(u64), MenuStep(i64), MenuWheel(f32), MenuType(str), MenuEnter, MenuClose, FocusMenu, Switcher
-    Mark(bool, u64, bool), DeleteMarked, OpenMarked, DeleteOne(bool, u64), Duplicate(bool, u64), CopyQuery(u64), Put(str), NewWith(str), ForgetRun(u64), ClearHistory
+    Mark(bool, u64, bool), DeleteMarked, OpenMarked, DeleteOne(bool, u64), Duplicate(bool, u64), CopyQuery(u64), Put(str), NewWith(str), Past(u64, bool), ForgetRun(u64), ClearHistory
     Versions(u64), GoneOpen, PastShow(u64), PastStep(i64), PastBack, PastCopy, PastFocus, Belongs(u64, str), RunOn(u64, u64), NoteOf(u64), ExportQuery(u64), SendOpen, SendColumn(u64), SendGo, SendWheel(f32, f32), JobStep, JobStop(u64), JobClose(u64), JobShow(u64), JobOpen(u64), JobPath(u64), JobOver(u64), Bring(BringStep), Trip(TripStep), Make(MakeDo), NewName(NameDo), Fire(FireDo), Linked(LinkDo), Backup(BackStep), Gather(GatherStep), SheetWheel(f32), CopyLink(u64), Share(Option<u64>), Twin(u64), IntoTyped(ui.FieldChange)
     Folder(u64), FolderName(u64), FolderNew(Option<u64>), FolderQuery(u64), FolderGone(u64), Seek(str), SeekFocus, ShelfHold(u64, f32), ShelfDrag(f32), ShelfDrop, ShelfLet, MoveTo(u64, Option<u64>), MoveNew(u64)
     Retitle(bool, u64), NameTyped(ui.FieldChange), SnippetNew(bool), SnippetPut(u64), RetitleDone, RetitleStop, FocusRetitle, TakeBack, Retrace(bool), UndoneOver(u64), OnlyValue(bool), Narrow(str), SortBy(u64, Sort, bool), SortMore(u64), Columns(ColumnsDo), ShowAs(u64, str), FormatNew(u64), GoColumn(u64), CloseOthers(u64, bool), CodeBoard
@@ -199,6 +199,10 @@ pub struct State {
     adds_use: bool = false
     facts: Vec<bloodql.catalog.Fact> = []
     wants_inside: u64 = 0
+    /// The script of the table whose history somebody chose, and the path of that table.
+    wants_past: u64 = 0
+    past_script: str = ""
+    past_path: str = ""
     inside_problem: str = ""
     /// The name of the table to open once the list arrives.
     first: str = ""
@@ -1027,7 +1031,7 @@ fn icon_of(o: bloodql.catalog.Object) -> bloodql.icons.Icon {
     match o.form {
         .Table => .Table
         .View => .Eye
-        .Other => if o.kind == "function" || o.kind == "procedure" || o.kind == "aggregate" || o.kind == "trigger" || o.kind == "operator" || o.kind == "event trigger" || o.kind == "event" { .Code } else if o.kind == "role" || o.kind == "user" { .Person } else if o.kind == "extension" { .Box } else { .Part }
+        .Other => if o.kind == "function" || o.kind == "procedure" || o.kind == "aggregate" || o.kind == "trigger" || o.kind == "operator" || o.kind == "event trigger" || o.kind == "event" { .Code } else if o.kind == "role" || o.kind == "user" { .Person } else if o.kind == "extension" || o.kind == "package" { .Box } else if o.kind == "sequence" { .Steps } else { .Part }
     }
 }
 

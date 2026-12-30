@@ -303,7 +303,7 @@ def trust(home):
         ran = with_keyring(home, "app/trust_tests.blood", OPENSSL_CONF=f"{home}/openssl.cnf")
     finally:
         over.set()
-        for server in ("pg14", "my84", "ch24", "ms22", "ms25s"):
+        for server in ("pg14", "my84", "ma106", "ma131", "ch24", "ms22", "ms25s"):
             lab.use_certificate(server, "good")
         asks("alter system reset ssl_min_protocol_version;\nalter system reset ssl_max_protocol_version;\ndrop role if exists md5_test;\nselect pg_reload_conf();")
     sys.exit(ran.returncode)

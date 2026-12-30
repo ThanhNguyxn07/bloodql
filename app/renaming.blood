@@ -43,7 +43,7 @@ priv fn name_noun(kind: bloodql.db.Kind, what: str) -> str {
             "operator" | "extension" | "" => ""
             other => other.clone()
         }
-        .MySql => match what { "view" | "event" => what.clone(), _ => "" }
+        .MySql => match what { "view" | "event" | "sequence" => what.clone(), _ => "" }
         .ClickHouse => match what { "view" | "materialized view" => "table", "dictionary" => "dictionary", _ => "" }
         .Trino => match what { "view" | "materialized view" => what.clone(), _ => "" }
         .SqlServer => match what { "view" | "function" | "procedure" | "trigger" | "sequence" | "synonym" => what.clone(), "alias type" | "table type" => "type", _ => "" }
@@ -52,13 +52,13 @@ priv fn name_noun(kind: bloodql.db.Kind, what: str) -> str {
 }
 
 /// Whether the name of this thing can be changed here. Tables have their own way, together with their columns.
-fn can_rename(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool { o.kind != "table" && name_noun(kind, o.kind) != "" }
+fn can_rename(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool { !o.is_table() && name_noun(kind, o.kind) != "" }
 
 fn can_rename_part(kind: bloodql.db.Kind, what: NameWhat, o: bloodql.catalog.Object) -> bool {
     match what {
         .Object => can_rename(kind, o)
         .Schema => kind == .Postgres || kind == .ClickHouse || kind == .Trino
-        .Index => kind == .Postgres || (kind == .MySql || kind == .SqlServer) && o.kind == "table"
+        .Index => kind == .Postgres || (kind == .MySql || kind == .SqlServer) && o.is_table()
         .Rule | .Trigger => kind == .Postgres || kind == .SqlServer && o.kind == "table"
         .Value => kind == .Postgres && o.kind == "enum"
     }
@@ -108,7 +108,7 @@ fn rename_wrong(kind: bloodql.db.Kind, r: Renaming, has: bloodql.catalog.Content
     if to == "" { return "It needs a name." }
     if to == r.old { return "That is the name it has now." }
     if kind == .Postgres && to.len() > 63 { return "PostgreSQL cuts names after 63 letters, so this one is too long." }
-    if kind == .MySql && to.len() > 64 { return "MySQL takes names of up to 64 letters." }
+    if kind == .MySql && to.len() > 64 { return "A name has up to 64 letters here." }
     if kind == .SqlServer && std.text.char_count(to) > 128 { return "SQL Server names can have up to 128 characters." }
     match r.what {
         .Schema => for one in has.schemas { if one == to { return "There is a schema called $to already." } }

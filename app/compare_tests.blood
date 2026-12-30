@@ -117,7 +117,7 @@ create function model_test.touch() returns trigger language plpgsql as 'begin re
 @tag("lab")
 test "COMPARE-02 the same in MySQL" {
     provide { bloodql.db.Engines } {
-        for port in ["56480", "56490"] {
+        for port in ["56480", "56490", "56306", "56331"] {
             let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='objects' user='root' sslmode='disable'", "lab-only", "", "", "")
             defer bloodql.db.Engines.close(s)
             for sql in ["drop database if exists mine_test", "drop database if exists model_test", "create database mine_test", "create database model_test",
@@ -130,7 +130,7 @@ test "COMPARE-02 the same in MySQL" {
             }
             let same = matched(s, .MySql, "mine_test", s, "model_test")
             assert "$port $same" == "$port "
-            assert did(s, .Read, [bloodql.db.Statement.of("select cast(if(count(*) = 1, '1', 'no') as json) from mine_test.people p join mine_test.visits v on v.person = p.id where name = 'Ann' and age = 41 and twice = 82")]) == ""
+            assert did(s, .Read, [bloodql.db.Statement.of("select if(count(*) = 1, '1', (select table_name from information_schema.tables)) from mine_test.people p join mine_test.visits v on v.person = p.id where name = 'Ann' and age = 41 and twice = 82")]) == ""
             for sql in ["drop database mine_test", "drop database model_test"] { assert did(s, .Whole, [bloodql.db.Statement.ours(sql)]) == "" }
         }
     }
@@ -281,5 +281,44 @@ create materialized view $mine.sums as select 1 a; create materialized view $mod
         assert left == "~ table strict\n  by hand, a has to have a value, and Trino cannot say that of a column that is there\n\n"
         for one in [mine, model] { assert did(s, .Plain, [bloodql.db.Statement.of("drop schema $one cascade")]) == "" }
         bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "MARIA-07 a comparison knows sequences, packages, history and periods of MariaDB" {
+    provide { bloodql.db.Engines } {
+        for port in ["56306", "56311", "56314", "56318", "56331"] {
+            let server = bloodql.lab_server(port)
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='objects' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in ["drop database if exists mine_maria", "drop database if exists model_maria", "drop database if exists empty_test", "create database mine_maria", "create database model_maria", "create database empty_test"
+                "create table mine_maria.prices (id int primary key, price int not null, gone int) with system versioning", "insert into mine_maria.prices values (1, 5, 1)", "update mine_maria.prices set price = 6"
+                "create table model_maria.prices (id int primary key, price decimal(10,2) not null default 0, note varchar(9) without system versioning, key by_price (price)) with system versioning"
+                "create table mine_maria.from_now (id int primary key, a int)", "create table model_maria.from_now (id int primary key, a int, b int) with system versioning", "insert into mine_maria.from_now values (1, 2)"
+                "create table mine_maria.until_now (id int primary key, a int) with system versioning", "create table model_maria.until_now (id int primary key, a int, b int)"
+                "create table mine_maria.stays (room int not null, came date not null, went date not null)", "create table model_maria.stays (room int not null, came date not null, went date not null, period for stay (came, went), primary key (room, stay without overlaps))"
+                "create table mine_maria.leaves (room int not null, came date not null, went date not null, period for stay (came, went), unique key one_each (room, stay without overlaps))", "create table model_maria.leaves (room int not null, came date not null, went date not null)"
+                "create sequence mine_maria.tickets start with 5 increment by 1", "do nextval(mine_maria.tickets)", "create sequence model_maria.tickets start with 5 increment by 3 maxvalue 5000 cycle"
+                "create sequence model_maria.only_there", "create sequence mine_maria.only_here"
+                "create table model_maria.numbered (id int primary key default (next value for model_maria.only_there), who inet6, doc json)"
+                "create function mine_maria.f() returns int deterministic return 1", "create function model_maria.f() returns int deterministic return 2"
+                "set sql_mode = 'ORACLE'", "create package mine_maria.tools as function twice(n int) return int; end", "create package body mine_maria.tools as function twice(n int) return int as begin return n * 3; end; end"
+                "create package model_maria.tools as function twice(n int) return int; procedure more; end", "create package body model_maria.tools as function twice(n int) return int as begin return n * 2; end; procedure more as begin select 1; end; end"
+                "create package model_maria.new_one as function one return int; end", "create package body model_maria.new_one as function one return int as begin return 1; end; end", "set sql_mode = default"] {
+                assert "$sql ${did(s, .Plain, [bloodql.db.Statement.of(sql)])}" == "$sql "
+            }
+            let same = matched(s, .MySql, "mine_maria", s, "model_maria", server)
+            assert "$port $same" == "$port "
+            // What the old rows were is still there, and a sequence goes on where it was.
+            assert did(s, .Read, [bloodql.db.Statement.of("select json_extract(if((select count(*) from mine_maria.prices for system_time all) = 2 and mine_maria.f() = 2 and (select count(*) from mine_maria.from_now where a = 2) = 1, '1', 'no'), '$$')")]) == ""
+            assert did(s, .Whole, [bloodql.db.Statement.of("create table mine_maria.went_on as select nextval(mine_maria.tickets) n"), bloodql.db.Statement.of("select 1 from mine_maria.went_on where n < 6 into @nothing")]) == ""
+            // Everything there is goes into an empty one, and out of it again.
+            let whole = matched(s, .MySql, "empty_test", s, "objects", server)
+            assert "$port $whole" == "$port "
+            assert did(s, .Whole, [bloodql.db.Statement.of("drop database model_maria"), bloodql.db.Statement.of("create database model_maria")]) == ""
+            let none = matched(s, .MySql, "empty_test", s, "model_maria", server)
+            assert "$port $none" == "$port "
+            for sql in ["drop database mine_maria", "drop database model_maria", "drop database empty_test"] { assert did(s, .Whole, [bloodql.db.Statement.of(sql)]) == "" }
+        }
     }
 }
