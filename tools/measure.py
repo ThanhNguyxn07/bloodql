@@ -3332,6 +3332,148 @@ def query_tabs(display, mouse, system, env):
         confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first.startswith("select 8 from pg_class") and copied().startswith("select"))
 
 
+def table_tabs(display, mouse, system, env):
+    """Several tables open at once, with the mouse and the keys a browser has."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "shop.db")
+    db = sqlite3.connect(path)
+    db.executescript("""
+        create table customers (id integer primary key, name text not null);
+        create table orders (id integer primary key, customer integer not null references customers (id), total integer not null);
+        create table notes (id integer primary key, body text);
+        with recursive g (n) as (select 1 union all select n + 1 from g where n < 500) insert into customers select n, 'Customer ' || n from g;
+        with recursive g (n) as (select 1 union all select n + 1 from g where n < 500) insert into orders select n, 501 - n, n * 10 from g;
+        insert into notes values (1, 'one'), (2, 'two');
+    """)
+    db.close()
+    h.start_file(path)
+
+    def control(key, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, "-k", key, "-s", "60", *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def write(text, *keys):
+        subprocess.run(["wtype", "-s", "150", *(["--", text] if text else [])], env=display.env, check=True)
+        for key in keys:
+            subprocess.run(["wtype", "-s", "100", "-k", key], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def tabs():
+        """The names on the tabs, in the top bar."""
+        return [n["name"] for n in h.tree() if n["role"] == "button" and n["box"][1] < 12 and n["box"][0] > 40 and n["name"] and n["box"][2] > 60 and not n["name"].startswith("Review")]
+
+    def shows(table):
+        return h.until(lambda: any(n["name"] == f"Rows of {table}" for n in h.tree()), 4)
+
+    def on(name, side=True):
+        """The middle of a table in the sidebar, or of a tab."""
+        for n in h.tree():
+            if n["role"] == "button" and n["name"].split(",")[0] == name and (n["box"][1] > 60) == side:
+                return int(n["box"][0] + 60), int(n["box"][1] + n["box"][3] / 2)
+        return 0, 0
+
+    def held(name):
+        ctrl = display.holding("ctrl", 0.9)
+        time.sleep(0.35)
+        mouse.click(*on(name))
+        ctrl.wait()
+        time.sleep(0.5)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        h.press("Hands")
+        first = shows("customers")
+        one = tabs()
+        held("orders")
+        confirm("TAB-15", "A click with Ctrl opens a table in a tab of its own", first and one == ["customers"] and shows("orders") and tabs() == ["customers", "orders"], tabs())
+        mouse.click(*on("notes"), 0x112)
+        confirm("TAB-15", "And so does the mouse wheel", shows("notes") and tabs() == ["customers", "orders", "notes"], tabs())
+        h.look("table-tabs")
+        control("Tab", shift=True)
+        back = shows("orders")
+        control("f")
+        write("total > 4000", "Return")
+        filtered = h.sees("100 rows")
+        control("Tab")
+        there = shows("notes")
+        control("Tab", shift=True)
+        confirm("TAB-15", "Ctrl Tab goes from one to the other, and each keeps its filter", back and there and shows("orders") and filtered and h.sees("100 rows"), h.words()[:400])
+        control("t")
+        h.look("table-tabs-ask")
+        write("cust", "Return")
+        confirm("TAB-15", "Ctrl T asks for a table and opens it beside the others", shows("customers") and tabs() == ["customers", "orders", "customers", "notes"], tabs())
+        control("w")
+        less = tabs()
+        control("t", shift=True)
+        confirm("TAB-15", "Ctrl W closes a tab and Ctrl Shift T brings it back", len(less) == 3 and len(tabs()) == 4, (less, tabs()))
+        mouse.click(*on("notes", False), 0x112)
+        time.sleep(0.5)
+        confirm("TAB-15", "The mouse wheel closes a tab that is not on screen", "notes" not in tabs() and len(tabs()) == 3, tabs())
+        for name in ["orders", "notes", "customers", "orders", "notes", "customers"]:
+            held(name)
+        many = tabs()
+        display.resize(900, 560)
+        time.sleep(0.8)
+        h.look("table-tabs-many")
+        display.resize(1440, 900)
+        time.sleep(0.6)
+        confirm("TAB-15", "Many tabs and a small window go together", run.alive() and len(many) >= 6, many)
+        mouse.click(*on("notes", False), 0x111)
+        time.sleep(0.4)
+        h.look("table-tabs-menu")
+        h.press("Close the others")
+        time.sleep(0.5)
+        confirm("TAB-15", "Close the others leaves one", tabs() == ["notes"] and shows("notes"), tabs())
+        # What waits for the review marks the tab, and every tab has its own page.
+        write("", "Right", "Return")
+        control("a")
+        write("changed", "Return")
+        held("orders")
+        shows("orders")
+        h.press("Structure")
+        inside = h.sees("Indexes") or h.sees("Definition")
+        h.look("table-tabs-owes")
+        control("Tab")
+        rows = shows("notes") and h.sees("Review")
+        h.look("table-tabs-changed")
+        control("Tab")
+        confirm("TAB-17", "Each tab has its own page, and an edit waits in the one it was made in", inside and rows and h.until(lambda: not any(n["name"] == "Rows of orders" for n in h.tree()), 2), h.words()[:500])
+        h.press("Rows", True)
+        shows("orders")
+        # A tab that is pulled out of the bar becomes a window of its own.
+        x, y = on("orders", False)
+        mouse.move(x, y)
+        time.sleep(0.2)
+        mouse.button(1)
+        for k in range(1, 18):
+            mouse.move(x + k * 6, y + k * 18)
+            time.sleep(0.015)
+        time.sleep(0.2)
+        h.look("table-tabs-pull")
+        mouse.button(0)
+        time.sleep(1.5)
+        h.look("table-tabs-pulled")
+        many = json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout)
+
+        def names(node):
+            return ([node["name"]] if node.get("pid") else []) + [n for c in node.get("nodes", []) + node.get("floating_nodes", []) for n in names(c)]
+
+        confirm("TAB-17", "A tab pulled out of the bar becomes a window of its own", sorted(names(many)) == ["notes · Hands · BloodQL", "orders · Hands · BloodQL"], names(many))
+        subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
+        time.sleep(0.8)
+        held("orders")
+        shows("orders")
+        time.sleep(1.2)
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        h.press("Hands")
+        confirm("TAB-15", "The same tables are open after a start", shows("orders") and tabs() == ["notes", "orders"], tabs())
+        h.look("table-tabs-again")
+
+
 def answers_and_fields(display, mouse, system, env):
     """The rows of a query sorted, as text and as a chart, pinned, edited and asked for with values."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -10280,6 +10422,87 @@ def lists_in_front(display, mouse, system, env):
         h.close()
 
 
+def without_a_title_bar(display, mouse, system, env):
+    """On a desktop that draws no title bar, such as GNOME, the window is moved, resized and closed by its own means."""
+    import floating
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "bare.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    desk = floating.Floating(display, bare=True)
+    names = ("Minimize", "Maximize", "Close")
+
+    def shown():
+        return {n["name"]: n["box"] for n in h.tree() if n["role"] == "button" and n["name"] in (*names, "Restore")}
+
+    def drag(x, y, by_x, by_y):
+        left, top, _, _ = desk.size()[0]
+        mouse.move(left + x - 1, top + y)
+        mouse.move(left + x, top + y)
+        time.sleep(0.2)
+        mouse.button(1)
+        for step in range(1, 11):
+            time.sleep(0.03)
+            mouse.move(left + x + by_x * step // 10, top + y + by_y * step // 10)
+        mouse.button(0)
+        time.sleep(0.6)
+
+    try:
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client", "WAYLAND_DISPLAY": "wayland-floating"}) as run:
+            h.sees("Hands", 10)
+            desk.lift()
+            # The desktop behind draws a border of its own around a window that asks for nothing.
+            at = shown()
+            h.look("window-bare")
+            confirm("WINDOW-14", "The top bar has buttons to minimize, maximize and close", all(n in at for n in names), at)
+            was = desk.size()[0]
+            mouse.click(was[0] + 640, was[1] + 18)
+            time.sleep(0.6)
+            confirm("WINDOW-14", "A click alone moves nothing", not desk.asked and desk.size()[0] == was, desk.asked)
+            drag(640, 18, 60, 40)
+            now = desk.size()[0]
+            confirm("WINDOW-14", "Dragging the top bar moves the window", desk.asked == ["move"] and 0 <= 60 - (now[0] - was[0]) <= 8 and 0 <= 40 - (now[1] - was[1]) <= 8 and now[2:] == was[2:], (was, now, desk.asked))
+            desk.asked.clear()
+            drag(640, 18, -60, -40)
+            confirm("WINDOW-14", "It can be dragged again right away", desk.asked == ["move"] and all(abs(a - b) <= 8 for a, b in zip(desk.size()[0], was)), (was, desk.size(), desk.asked))
+            desk.asked.clear()
+            mouse.click(was[0] + 640, was[1] + 18, RIGHT)
+            confirm("WINDOW-14", "A right click asks the desktop for its menu of the window at that place", len(desk.asked) == 1 and desk.asked[0].startswith("menu 6"), desk.asked)
+            desk.asked.clear()
+            drag(was[2] - 2, was[3] - 2, 80, 50)
+            now = desk.size()[0]
+            confirm("WINDOW-14", "The corner makes the window larger", desk.asked == ["resize 10"] and abs(now[2] - was[2] - 80) <= 2 and abs(now[3] - was[3] - 50) <= 2, (was, now, desk.asked))
+            desk.asked.clear()
+            drag(1, 300, 40, 0)
+            confirm("WINDOW-14", "An edge moves only that side", desk.asked == ["resize 4"] and desk.size()[0][3] == now[3], (now, desk.size(), desk.asked))
+            desk.asked.clear()
+            drag(450, 300, 40, 40)
+            confirm("WINDOW-14", "Dragging on the page moves nothing", not desk.asked, desk.asked)
+            h.press("Maximize")
+            time.sleep(0.8)
+            h.look("window-bare-large")
+            large = desk.size()[0][2:]
+            confirm("WINDOW-14", "The button expands the window and then offers to restore it", large == tuple(display.size) and "Restore" in shown() and "Maximize" not in shown(), (large, desk.asked))
+            h.press("Restore")
+            time.sleep(0.8)
+            desk.asked.clear()
+            h.press("Minimize")
+            time.sleep(0.4)
+            confirm("WINDOW-14", "The button minimizes the window", desk.asked == ["minimize"] and run.alive(), desk.asked)
+            h.press("Close")
+            time.sleep(1.5)
+            confirm("WINDOW-14", "The button closes the window", not run.alive(), "")
+        with Run(display, "--empty", env={**display.env, "WAYLAND_DEBUG": "client"}) as run:
+            h.sees("Hands", 10)
+            confirm("WINDOW-14", "With a title bar from the desktop there are no second buttons", not shown(), shown())
+    finally:
+        desk.close()
+        h.close()
+
+
 def growing(display, mouse, system, env):
     """A double click on the empty part of the top bar expands the window, and another brings back the size it had."""
     import floating
@@ -11822,7 +12045,8 @@ def by_ear(display, mouse, system, env):
                     break
             confirm("KEYS-05", "F6 goes round the parts of the window", 3 <= len(set(stops)) <= 6, str(stops))
             for n in tree():
-                if n["role"] == "button" and n["name"].startswith("customers"):
+                # The tab of the table in the top bar has the same name.
+                if n["role"] == "button" and n["name"].startswith("customers") and n["box"][0] < 300 and n["box"][1] > 44:
                     ear.ask("focus", n["key"])
             time.sleep(0.3)
             first = on()[1]
@@ -11833,6 +12057,16 @@ def by_ear(display, mouse, system, env):
             key("Home")
             again_ = on()[1]
             confirm("KEYS-02", "Arrows, End and Home go through the list of tables", first.startswith("customers") and second != first and last not in (first, second) and again_ not in (last, second), str((first, second, last, again_)))
+            for _ in range(20):
+                if on()[1].startswith("customers"):
+                    break
+                key("Down")
+            passed_by = []
+            for _ in range(4):
+                key("Down")
+                passed_by.append(on()[1])
+            key("Up")
+            confirm("KEYS-02", "The arrows go through the columns of the open table and on to the next one", passed_by[:3] == ["id, integer", "name, text", "orders"], str(passed_by))
             # The rows.
             press("orders")
             time.sleep(0.6)
@@ -13445,6 +13679,7 @@ def main():
         (None, filtering_boards),
         (None, a_wall_display),
         (None, query_tabs),
+        (None, table_tabs),
         (None, answers_and_fields),
         (None, keys_and_plans),
         (None, copy_forms),
@@ -13537,7 +13772,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, growing), (None, without_a_title_bar), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),
