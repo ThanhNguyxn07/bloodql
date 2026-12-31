@@ -314,6 +314,7 @@ fn can_check(kind: bloodql.db.Kind, sql: str) -> bool {
     match kind {
         .Sqlite => word != "explain" && word != "pragma"
         .ClickHouse => word == "select" || word == "with"
+        .DuckDb => { for one in ["select", "with", "from", "values", "table", "pivot", "unpivot", "summarize", "insert", "update", "delete", "merge"] { if word == one { return true } }; false }
         .MySql => word == "select" || word == "with" || word == "insert" || word == "update" || word == "delete" || word == "replace" || word == "table"
         _ => word == "select" || word == "with" || word == "insert" || word == "update" || word == "delete" || word == "merge" || word == "values" || word == "table"
     }
@@ -375,7 +376,7 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
         "explain_query" => {
             let sql = bloodql.asking.arg(call.args, "sql")
             if !can_check(kind, sql) { call_done(mut s, i, "The database has no plan for this kind of statement.", true); return true }
-            if bloodql.explain.unplannable(sql, kind, s.has.server, changes_here(s)) { call_done(mut s, i, bloodql.explain.MARIA_READS_ONLY, true); return true }
+            if bloodql.explain.unplannable(sql, kind, s.has.server, changes_here(s)) { call_done(mut s, i, bloodql.explain.reads_only(kind), true); return true }
             errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(sql, kind, false, s.has.server)}$sql")] })
         }
         "show_query" => {
@@ -430,6 +431,8 @@ fn measure_sql(kind: bloodql.db.Kind, unused: bool) -> Option<str> {
         (.ClickHouse, false) => .Some("select table, formatReadableSize(sum(bytes_on_disk)) as size, sum(rows) as about_rows from system.parts where active and database = currentDatabase() group by table order by sum(bytes_on_disk) desc limit 25")
         (.SqlServer, false) => .Some("select top (25) concat(schema_name(t.schema_id), '.', t.name) as [table], concat(convert(decimal(18, 1), sum(a.used_pages) / 128.0), ' MB') as size, max(p.rows) as about_rows from sys.tables t join sys.partitions p on p.object_id = t.object_id join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end where t.is_ms_shipped = 0 group by t.schema_id, t.name order by sum(a.used_pages) desc")
         (.SqlServer, true) => .Some("select top (25) concat('index ', i.name, ' on ', schema_name(t.schema_id), '.', t.name) as unused, concat(convert(decimal(18, 1), sum(a.used_pages) / 128.0), ' MB') as size from sys.tables t join sys.indexes i on i.object_id = t.object_id join sys.partitions p on p.object_id = i.object_id and p.index_id = i.index_id join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end left join sys.dm_db_index_usage_stats u on u.database_id = db_id() and u.object_id = i.object_id and u.index_id = i.index_id where t.is_ms_shipped = 0 and i.type = 2 and i.is_unique = 0 and i.is_disabled = 0 and isnull(u.user_seeks + u.user_scans + u.user_lookups, 0) = 0 group by i.name, t.schema_id, t.name order by sum(a.used_pages) desc")
+        // Bytes are only told for one table at a time.
+        (.DuckDb, false) => .Some("select schema_name || '.' || table_name as \"table\", estimated_size as about_rows from duckdb_tables() where database_name = current_database() and not internal order by 2 desc limit 25")
         // Not every SQLite can tell. Then the guess below is all there is.
         (.Sqlite, false) => .Some("select m.tbl_name as \"table\", (sum(d.pgsize) / 1024) || ' kB' as size from dbstat d join sqlite_master m on m.name = d.name group by 1 order by sum(d.pgsize) desc limit 25")
         _ => .None
@@ -477,7 +480,7 @@ priv fn errand_go(mut s: State, move e: Errand) -> bool needs { bloodql.db.Engin
     e.ticket = s.asker.tickets
     let one = e.list[e.at].clone()
     let most = if e.name == "read_rows" { MOST_READ } else { 5000u64 }
-    let how = if e.name == "explain_query" || e.name == "show_query" { bloodql.explain.mode(s.has.server, changes_here(s)) } else { bloodql.db.Mode.Read }
+    let how = if e.name == "explain_query" || e.name == "show_query" { bloodql.explain.mode(kind_of(s), s.has.server, changes_here(s)) } else { bloodql.db.Mode.Read }
     let sent = bloodql.db.run(session, e.ticket, how, most, [move one])
     if !sent { let call = e.call; call_done(mut s, call, "The database cannot be reached.", true); return true }
     s.asker.errand = .Some(move e)

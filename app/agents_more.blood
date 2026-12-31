@@ -43,8 +43,8 @@ priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> blo
         if text_of(args, "token") != "" || text_of(args, "password") != "" { fail No { why: "Leave the deploy key out. The person types it in BloodQL." } }
         if c.problem() is .Some(why) { fail No { why: why.clone() } }
     } else if c.account != old.account { fail No { why: "Only a Cloudflare D1 connection has an account ID." } }
-    if c.is_file() && (c.host != old.host || c.port != old.port || c.user != old.user || c.database != old.database || c.tls != old.tls || c.proxy != old.proxy) { fail No { why: "${old.name} is a SQLite file. It has a file, a name and a label, and ssh when it is on another computer." } }
-    if c.kind != .Sqlite && c.file != old.file { fail No { why: "${old.name} is a server. It has no file." } }
+    if c.is_file() && (c.host != old.host || c.port != old.port || c.user != old.user || c.database != old.database || c.tls != old.tls || c.proxy != old.proxy) { fail No { why: "${old.name} is a ${old.kind.name()} file. It has a file, a name and a label, and ssh when it is on another computer." } }
+    if c.kind != .Sqlite && c.kind != .DuckDb && c.file != old.file { fail No { why: "${old.name} is a server. It has no file." } }
     c
 }
 
@@ -519,7 +519,7 @@ priv fn plan_schema(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     let form = text_of(args, "format")
     let known: Vec<str> = ["", "sql", "mermaid", "dbml", "svg", "png", "pdf"]
     if !std.Vec.contains(known, form) { fail No { why: "format is one of sql, dbml, mermaid, svg, png and pdf." } }
-    let engine: Option<bloodql.db.Kind> = match text_of(args, "engine") { "" => .None, "postgres" => .Some(.Postgres), "mysql" | "mariadb" => .Some(.MySql), "sqlite" => .Some(.Sqlite), "clickhouse" => .Some(.ClickHouse), "sqlserver" | "mssql" => .Some(.SqlServer), "trino" => .Some(.Trino), _ => fail No { why: "engine is one of postgres, mysql, sqlite, clickhouse, sqlserver and trino." } }
+    let engine: Option<bloodql.db.Kind> = match text_of(args, "engine") { "" => .None, "postgres" => .Some(.Postgres), "mysql" | "mariadb" => .Some(.MySql), "sqlite" => .Some(.Sqlite), "clickhouse" => .Some(.ClickHouse), "sqlserver" | "mssql" => .Some(.SqlServer), "trino" => .Some(.Trino), "duckdb" => .Some(.DuckDb), _ => fail No { why: "engine is one of postgres, mysql, sqlite, clickhouse, sqlserver, trino and duckdb." } }
     let code = text_of(args, "code")
     let file = text_of(args, "file")
     if (code == "") == (file == "") { fail No { why: "Give either code or file." } }

@@ -103,6 +103,7 @@ pub fn statement(kind: bloodql.db.Kind, soon: bool = false, side: bloodql.catalo
         .MySql => bloodql.catalog.MYSQL_DIAGRAM
         .ClickHouse => bloodql.catalog.CLICKHOUSE_DIAGRAM
         .Trino => bloodql.catalog.TRINO_DIAGRAM
+        .DuckDb => bloodql.catalog.duck_diagram()
         .SqlServer => bloodql.catalog.sqlserver_diagram(soon)
         _ => "select n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)), exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisunique and i.indnatts = 1 and i.indkey[0] = a.attnum), fn.nspname, fc.relname, fa.attname, k.conname, case when et.typtype = 'e' then pg_catalog.format_type(et.oid, null) end, case when et.typtype = 'e' then (select pg_catalog.string_agg(pg_catalog.quote_literal(e.enumlabel), ', ' order by e.enumsortorder) from pg_catalog.pg_enum e where e.enumtypid = et.oid) end, {{12 case when a.attgenerated = '' then pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) end {{else}} pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)}}, {{10 a.attidentity <> '' {{else}} false}}, k.confdeltype, k.confupdtype from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_catalog.pg_type ct on ct.oid = a.atttypid left join pg_catalog.pg_type et on et.oid = case when ct.typcategory = 'A' and ct.typelem <> 0 then ct.typelem else ct.oid end left join pg_catalog.pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum left join pg_catalog.pg_constraint k on k.conrelid = c.oid and k.contype = 'f' {{11 and k.conparentid = 0 }}and a.attnum = any(k.conkey) left join pg_catalog.pg_class fc on fc.oid = k.confrelid left join pg_catalog.pg_namespace fn on fn.oid = fc.relnamespace left join pg_catalog.pg_attribute fa on fa.attrelid = k.confrelid and fa.attnum = k.confkey[{{9.5 array_position(k.conkey, a.attnum) {{else}} (select i from generate_subscripts(k.conkey, 1) i where k.conkey[i] = a.attnum limit 1)}}] where c.relkind in ('r', 'p', 'v', 'm', 'f') {{10 and not c.relispartition }}and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.objid = c.oid and d.deptype = 'e') order by n.nspname <> 'public', n.nspname, c.relname, a.attnum"
     })
@@ -131,7 +132,7 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
         if k > 0 && out.nodes[n].fields[k - 1].name == column {
             k -= 1
         } else {
-            out.nodes[n].fields.push(Field { name: move column, kind: bloodql.db.cell(result, r, 3) ?? "", nullable: bloodql.catalog.yes(bloodql.db.cell(result, r, 4)), primary: bloodql.catalog.yes(bloodql.db.cell(result, r, 5)), unique: bloodql.catalog.yes(bloodql.db.cell(result, r, 6)), linked: to is .Some(_) })
+            out.nodes[n].fields.push(Field { name: move column, kind: bloodql.catalog.duck_type(bloodql.db.cell(result, r, 3) ?? ""), nullable: bloodql.catalog.yes(bloodql.db.cell(result, r, 4)), primary: bloodql.catalog.yes(bloodql.db.cell(result, r, 5)), unique: bloodql.catalog.yes(bloodql.db.cell(result, r, 6)), linked: to is .Some(_) })
             let usual = bloodql.db.cell(result, r, 13) ?? ""
             let counts = bloodql.catalog.yes(bloodql.db.cell(result, r, 14)) || std.text.starts_with(usual, "nextval(")
             out.nodes[n].fields[k].usual = if counts { "" } else { bloodql.ddl.given(usual) }
@@ -401,6 +402,7 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
     let done: Vec<bool> = []
     for _n in d.nodes { done.push(false) }
     let later: Vec<u64> = []
+    let lost: Vec<str> = []
     let out = ""
     // Only Postgres keeps such types apart from the tables. Elsewhere the values stand with the column.
     homes = []
@@ -412,7 +414,7 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
             let create = std.text.replace("create schema ${bloodql.catalog.name_in(kind, one)}", "'", "''")
             out.push("if schema_id(N'$name') is null exec(N'$create');\n")
         }
-    } else if kind == .Postgres || from is .Some(_) { for one in homes { out.push("create ${if kind == .Postgres { "schema" } else { "database" }} if not exists ${bloodql.catalog.easy_name(kind, one)};\n") } }
+    } else if kind == .Postgres || kind == .DuckDb || from is .Some(_) { for one in homes { if kind == .DuckDb && one == "main" { continue }; out.push("create ${if kind == .Postgres || kind == .DuckDb { "schema" } else { "database" }} if not exists ${bloodql.catalog.easy_name(kind, one)};\n") } }
     if kind == .Postgres { for one in d.named { out.push("create type ${bloodql.ddl.easy_path(kind, one.name)} as enum (${listed(one.values)});\n") } }
     let left = d.nodes.len()
     while left > 0 {
@@ -458,19 +460,28 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
             let next = if kind == .Postgres && !std.text.contains(std.text.lower(type_), "serial") { " generated by default as identity" } else if kind == .MySql { " auto_increment" } else { "" }
             lines.push("  ${bloodql.catalog.easy_name(kind, f.name)} $type_${if f.counts { next } else if usual != "" { " default $usual" } else { "" }}${if f.nullable || kind == .ClickHouse { "" } else { " not null" }}${if f.unique && !f.primary && kind != .ClickHouse && kind != .Trino { " unique" } else { "" }}")
             if f.primary { keys.push(bloodql.catalog.easy_name(kind, f.name)) }
+            // DuckDB has no columns that count on by themselves. A sequence does it for them.
+            if kind == .DuckDb && f.counts {
+                let next = called(Node { schema: n.schema.clone(), name: "${n.name}_${f.name}_seq" }, kind)
+                out.push("create sequence $next;\n")
+                lines[lines.len() - 1] = "  ${bloodql.catalog.easy_name(kind, f.name)} $type_ default nextval('${std.text.replace(next, "'", "''")}')${if f.nullable { "" } else { " not null" }}${if f.unique && !f.primary { " unique" } else { "" }}"
+            }
         }
         if kind == .SqlServer {
             std.sort.sort_by_key(mut ordered) { k => k.0 }
             for k in ordered { keys.push(k.1.clone()) }
-            for target in sqlserver_unique_targets(d, i, keys) { lines.push("  unique ($target)") }
+            for target in unique_targets(d, i, keys, kind) { lines.push("  unique ($target)") }
         }
         if keys.len() > 0 && kind != .ClickHouse && kind != .Trino { lines.push("  primary key (${std.text.join(keys, ", ")})") }
+        if kind == .DuckDb { for target in unique_targets(d, i, keys, kind) { lines.push("  unique ($target)") } }
         for k in 0..d.links.len() {
             let l = d.links[k]
             if l.from != i { continue }
             // ClickHouse and Trino have no foreign keys.
             let words = if kind == .ClickHouse || kind == .Trino { "" } else { key_words(d, k, kind) }
             if words == "" { continue }
+            // DuckDB makes a link only together with its table, and only inside one schema.
+            if kind == .DuckDb && (!done[l.to] && l.to != i || d.nodes[l.to].schema != n.schema) { lost.push("-- DuckDB cannot make this one: ${called(n, kind)} $words\n"); continue }
             // SQLite only takes them here, and does not mind a table that comes later.
             if done[l.to] || l.to == i || kind == .Sqlite { lines.push("  $words") } else { later.push(k) }
         }
@@ -481,12 +492,13 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
         done[i] = true
         left -= 1
     }
+    for one in lost { out.push(one) }
     for k in later { out.push("\nalter table ${called(d.nodes[d.links[k].from], kind)} add ${key_words(d, k, kind)};\n") }
     out
 }
 
 /// A foreign key can point at a unique index that the diagram does not otherwise script.
-priv fn sqlserver_unique_targets(d: Diagram, to: u64, primary: [str]) -> Vec<str> {
+priv fn unique_targets(d: Diagram, to: u64, primary: [str], kind: bloodql.db.Kind) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..d.links.len() {
         let link = d.links[i]
@@ -497,7 +509,7 @@ priv fn sqlserver_unique_targets(d: Diagram, to: u64, primary: [str]) -> Vec<str
         for k in all {
             let l = d.links[k]
             if l.field == NO_FIELD || l.target == NO_FIELD { break }
-            names.push(bloodql.catalog.easy_name(.SqlServer, d.nodes[to].fields[l.target].name))
+            names.push(bloodql.catalog.easy_name(kind, d.nodes[to].fields[l.target].name))
         }
         if names.len() != all.len() || names == primary.to_vec() { continue }
         let key = std.text.join(names, ", ")
@@ -519,6 +531,7 @@ priv fn type_in(d: Diagram, f: Field, was: bloodql.db.Kind, kind: bloodql.db.Kin
     if named_of(d, f.kind) is .Some(k) {
         let list = std.text.ends_with(f.kind, "[]")
         if kind == .Postgres { return "${bloodql.ddl.easy_path(kind, d.named[k].name)}${if list { "[]" } else { "" }}" }
+        if kind == .DuckDb { return "enum(${listed(d.named[k].values)})${if list { "[]" } else { "" }}" }
         if kind == .MySql && !list { return "enum(${listed(d.named[k].values)})" }
         if kind == .ClickHouse && !list { return if f.nullable && !f.primary { "Nullable(Enum(${listed(d.named[k].values)}))" } else { "Enum(${listed(d.named[k].values)})" } }
         return bloodql.crossing.kind_in(.Postgres, if list { "text[]" } else { "text" }, kind, f.primary || f.unique, f.nullable, true)
@@ -545,11 +558,11 @@ priv fn key_words(d: Diagram, i: u64, kind: bloodql.db.Kind) -> str {
 }
 
 /// MySQL takes no default for this, and its tables refuse to be made with one.
-priv fn then_words(when: str, t: Then, kind: bloodql.db.Kind) -> str { if t == .Nothing || t == .Refuse && kind == .SqlServer || t == .Usual && kind == .MySql { "" } else { " on $when ${t.words()}" } }
+priv fn then_words(when: str, t: Then, kind: bloodql.db.Kind) -> str { if t == .Nothing || kind == .DuckDb || t == .Refuse && kind == .SqlServer || t == .Usual && kind == .MySql { "" } else { " on $when ${t.words()}" } }
 
 priv fn called(n: Node, kind: bloodql.db.Kind) -> str {
     let schema = if kind == .SqlServer { bloodql.catalog.sqlserver_schema(n.schema) } else { n.schema.clone() }
-    if schema == "" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_name(kind, schema)}.${bloodql.catalog.easy_name(kind, n.name)}" }
+    if schema == "" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_space(kind, schema)}.${bloodql.catalog.easy_name(kind, n.name)}" }
 }
 
 /// Where a schema is, with the tables that are in it now.

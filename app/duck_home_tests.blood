@@ -1,0 +1,194 @@
+/// What the Server page and the backups do with a DuckDB file, tried on real ones.
+namespace bloodql
+
+priv fn duck_house(name: str) -> (str, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    bloodql.db.Engines.duck_home("build/lab/duckdb")
+    let path = "build/lab/duck-$name-${std.sys.Clock.wall().ns}.duckdb"
+    std.sys.Fs.write_atomic(path, "") catch { _ => () }
+    (path.clone(), bloodql.db.Engines.open(15, path, "", "", "", ""))
+}
+
+/// The cells of an answer, or why there is none.
+priv fn duck_rows(session: u64, mode: bloodql.db.Mode, sql: str) -> (Vec<Vec<Option<str>>>, str) needs { bloodql.db.Engines, std.sys.Clock } {
+    let out: Vec<Vec<Option<str>>> = []
+    if !bloodql.db.run(session, 1, mode, 5000, [bloodql.db.Statement.ours(sql)]) { return (out, "busy") }
+    let done = bloodql.db.wait_for(session, 1, 30_000)
+    for r in 0..done.rows {
+        let line: Vec<Option<str>> = []
+        for c in 0..done.columns.len() { line.push(bloodql.db.cell(done.handle, r, c)) }
+        out.push(line)
+    }
+    bloodql.db.Engines.free(done.handle)
+    (out, done.failure.message.clone())
+}
+
+priv fn duck_one(session: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let (rows, why) = duck_rows(session, .Read, sql)
+    if why != "" { return why }
+    if rows.len() == 0 || rows[0].len() == 0 { "" } else { rows[0][0].clone() ?? "NULL" }
+}
+
+priv fn duck_backed(session: u64, work: [bloodql.db.Statement]) -> (str, str) needs { bloodql.db.Engines, std.sys.Clock } {
+    if !bloodql.db.backup(session, 2, work) { return ("busy", "") }
+    let done = bloodql.db.wait_for(session, 2, 30_000)
+    bloodql.db.Engines.free(done.handle)
+    (done.failure.message.clone(), done.command.clone())
+}
+
+@tag("lab")
+test "DUCK-21 the Server page knows the size of every table, its columns, the settings and what to do" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_house("house")
+        let wrong = ""
+        for sql in ["create schema \"odd 'one\"", "create table big as select range as id, md5(range::varchar) as word, [range, range + 1] as pair from range(300000)", "create table small (a int)", "insert into small values (1)",
+            "create table \"odd 'one\".\"ta\"\"ble\" as select range as x from range(50000)", "create view seen as select * from big", "checkpoint"] {
+            let (_, why) = duck_rows(s, if sql == "checkpoint" { .Plain } else { .Whole }, sql)
+            if why != "" { wrong = "$wrong\n$sql $why" }
+        }
+        let (listed, _) = duck_rows(s, .Read, "select 'table', schema_name, table_name, table_oid::varchar from duckdb_tables() order by 2, 3")
+        let has = bloodql.catalog.Contents {}
+        for r in listed { has.objects.push(bloodql.catalog.Object { kind: "table", schema: r[1].clone() ?? "", name: r[2].clone() ?? "", id: r[3].clone() ?? "" }) }
+        let (whole, no_file) = duck_rows(s, .Read, bloodql.space.ask(.DuckDb)[0])
+        if no_file != "" { wrong = "$wrong\n$no_file" }
+        let all = bloodql.space.read(.DuckDb, whole)
+        let asked = bloodql.space.more(.DuckDb, has)
+        if asked.len() != 1 { wrong = "$wrong\n${asked.len()} questions" }
+        for sql in asked { let (rows, why) = duck_rows(s, .Read, sql); if why != "" { wrong = "$wrong\n$why" }; all.and(bloodql.space.read(.DuckDb, rows)) }
+        let .Some((bytes, _)) = all.file else { assert "no file $wrong" == ""; return }
+        let sum = bloodql.space.total(all.tables)
+        if all.tables.len() != 3 || sum == 0 || sum > bytes { wrong = "$wrong\n${all.tables.len()} tables $sum of $bytes" }
+        let order = bloodql.space.ranked(all.tables, .Size, "")
+        if order.len() == 3 {
+            let first: view bloodql.space.Room = all.tables[order[0]]
+            // Most of the file is this one table.
+            if first.name != "big" || first.rows != .Some(300000) || first.data * 10 < bytes * 5 { wrong = "$wrong\n${first.name} ${first.data} ${first.rows ?? 0}" }
+            let (rows, why) = duck_rows(s, .Read, bloodql.space.duck_pieces("main", "big"))
+            let pieces = bloodql.space.read_pieces(rows)
+            let together = 0u64
+            for p in pieces { together += p.bytes }
+            if why != "" || pieces.len() != 3 || pieces[0].name != "word" || !std.text.starts_with(pieces[0].about, "packed with ") || together + 3 < first.data || together > first.data + 3 { wrong = "$wrong\n$why ${pieces.len()} $together of ${first.data}" }
+        }
+        let (odd, why) = duck_rows(s, .Read, bloodql.space.duck_pieces("odd 'one", "ta\"ble"))
+        if why != "" || odd.len() != 1 { wrong = "$wrong\nodd $why" }
+        let (set, no) = duck_rows(s, .Read, bloodql.dials.ask(.DuckDb))
+        let dials = bloodql.dials.read(.DuckDb, set)
+        if no != "" || dials.len() < 100 { wrong = "$wrong\n$no ${dials.len()} settings" }
+        for whole in [true, false] {
+            for care in bloodql.care.list(.DuckDb, if whole { "" } else { "main.big" }, .None, 0) {
+                let (_, bad) = duck_rows(s, .Plain, care.sql)
+                if bad != "" { wrong = "$wrong\n${care.sql} $bad" }
+            }
+        }
+        if duck_one(s, "select count(*) from big") != "300000" { wrong = "$wrong\nrows" }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-22 a backup is an exact copy, and one that comes back leaves the old file beside it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (path, s) = duck_house("backup")
+        let wrong = ""
+        let other = bloodql.db.Engines.open(15, path, "", "", "", "")
+        for sql in ["create type mood as enum ('good', 'bad')", "create table t (id int primary key, m mood, l int[])", "insert into t select range, 'good', [range] from range(20000)"] { let (_, why) = duck_rows(s, .Whole, sql); if why != "" { wrong = "$wrong\n$why" } }
+        if duck_one(other, "select count(*) from t") != "20000" { wrong = "$wrong\nother" }
+        let copy = "$path.copy.duckdb"
+        let plan = bloodql.backup.Plan { kind: .DuckDb, database: "", path: copy.clone() }
+        let (why, _) = duck_backed(s, bloodql.backup.save(plan))
+        if why != "" { wrong = "$wrong\nsave $why" }
+        let (twice, _) = duck_backed(s, bloodql.backup.save(plan))
+        if !std.text.starts_with(twice, "There is a file with this name already") { wrong = "$wrong\ntwice $twice" }
+        assert bloodql.db.backup(s, 2, [bloodql.backup.look(copy, "")])
+        let looked = bloodql.db.wait_for(s, 2, 30_000)
+        let inside = bloodql.backup.looked(looked)
+        bloodql.db.Engines.free(looked.handle)
+        if inside.kind != "duckdb" || bloodql.backup.wrong(.DuckDb, inside) != "" || bloodql.backup.wrong(.Sqlite, inside) == "" { wrong = "$wrong\nlook ${inside.kind}" }
+        let (_, gone) = duck_rows(s, .Whole, "delete from t where id >= 5")
+        if gone != "" || duck_one(other, "select count(*) from t") != "5" { wrong = "$wrong\ndelete $gone" }
+        let back = bloodql.backup.Back { kind: .DuckDb, path: copy.clone(), inside: inside.clone(), database: path.clone(), new: false }
+        let (bad, kept) = duck_backed(s, bloodql.backup.restore(back))
+        if bad != "" || !std.text.ends_with(kept, ".before") { wrong = "$wrong\nback $bad $kept" }
+        // Both windows are in the file that came back, and the old one is whole.
+        for one in [s, other] { let n = duck_one(one, "select count(*) || ' ' || max(m::varchar) || ' ' || sum(l[1]) from t"); if n != "20000 good 199990000" { wrong = "$wrong\nafter $n" } }
+        let before = bloodql.db.Engines.open(15, kept, "", "", "", "")
+        if duck_one(before, "select count(*) from t") != "5" { wrong = "$wrong\nbefore" }
+        // The old file comes back while another window has it open, and that window works on.
+        let (swap, second) = duck_backed(s, bloodql.backup.restore(bloodql.backup.Back { kind: .DuckDb, path: kept.clone(), inside: inside.clone(), database: path.clone(), new: false }))
+        if swap != "" || second == kept || duck_one(s, "select count(*) from t") != "5" || duck_one(before, "select count(*) from t") != "5" { wrong = "$wrong\nswap $swap" }
+        let (itself, _) = duck_backed(s, bloodql.backup.restore(bloodql.backup.Back { kind: .DuckDb, path: path.clone(), inside: inside.clone(), database: path.clone(), new: false }))
+        if !std.text.starts_with(itself, "This is the file that is open.") { wrong = "$wrong\nitself $itself" }
+        let (again, _) = duck_backed(s, bloodql.backup.restore(back))
+        if again != "" { wrong = "$wrong\nagain $again" }
+        bloodql.db.Engines.close(before)
+        let new = "$path.new.duckdb"
+        let fresh = bloodql.backup.Back { kind: .DuckDb, path: copy.clone(), inside: inside.clone(), database: new.clone(), new: true }
+        let (no, _) = duck_backed(s, bloodql.backup.restore(fresh))
+        let made = bloodql.db.Engines.open(15, new, "", "", "", "")
+        if no != "" || duck_one(made, "select count(*) from t") != "20000" { wrong = "$wrong\nnew $no" }
+        bloodql.db.Engines.close(made)
+        let (taken, _) = duck_backed(s, bloodql.backup.restore(fresh))
+        if !std.text.starts_with(taken, "There is a file called ") { wrong = "$wrong\ntaken $taken" }
+        if (std.sys.Fs.exists("$new.before") catch { _ => true }) || (std.sys.Fs.exists("$new.part") catch { _ => true }) { wrong = "$wrong\nleft over" }
+        // A file that is damaged changes nothing.
+        std.sys.Fs.write_atomic("$path.bad", "12345678DUCK and nothing that anybody could read after it")?
+        let (broken, _) = duck_backed(s, bloodql.backup.restore(bloodql.backup.Back { kind: .DuckDb, path: "$path.bad", inside: inside.clone(), database: path.clone(), new: false }))
+        if !std.text.starts_with(broken, "This file could not be opened, so nothing was changed.") || duck_one(s, "select count(*) from t") != "20000" { wrong = "$wrong\nbroken $broken" }
+        // Changes go on after all of it.
+        let (_, on) = duck_rows(other, .Whole, "insert into t values (20001, 'bad', null)")
+        if on != "" || duck_one(s, "select count(*) from t") != "20001" { wrong = "$wrong\nafter $on" }
+        bloodql.db.Engines.close(other)
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+priv fn duck_plan(session: u64, mode: bloodql.db.Mode, work: [str]) -> (Option<bloodql.explain.Plan>, str) needs { bloodql.db.Engines, std.sys.Clock } {
+    let list: Vec<bloodql.db.Statement> = []
+    for sql in work { list.push(bloodql.db.Statement.of(sql)) }
+    if !bloodql.db.run(session, 1, mode, 100, list) { return (.None, "busy") }
+    let done = bloodql.db.wait_for(session, 1, 60_000)
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0..done.rows { rows.push([bloodql.db.cell(done.handle, r, 0), bloodql.db.cell(done.handle, r, 1)]) }
+    bloodql.db.Engines.free(done.handle)
+    if done.status != .Ok { return (.None, done.failure.message.clone()) }
+    let p = bloodql.explain.read(.DuckDb, [], rows) catch { bloodql.explain.Unread { why } => return (.None, why.clone()) }
+    (.Some(p), "")
+}
+
+@tag("lab")
+test "DUCK-24 every kind of plan reads well, and an index is tried and taken back" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_house("plans")
+        let wrong = ""
+        for sql in ["create table visits as select range as id, hash(range) % 200000 as customer, range / 100 as day, 'word ' || (hash(range * 7) % 5000) as note from range(3000000)", "create table people as select range as id, 'n' || range as name from range(200000)", "create table few (id int primary key, v varchar)", "insert into few select range, 'x' from range(5000)"] { let (_, why) = duck_rows(s, .Whole, sql); if why != "" { wrong = "$wrong\n$why" } }
+        for sql in ["select * from visits where customer = 5", "from visits select day, count(*) group by all order by 2 desc limit 5", "select p.name, count(*) from visits v join people p on p.id = v.customer group by 1", "select * from few where id = 7",
+            "select *, row_number() over (partition by v order by id) from few", "with recursive t(n) as (select 1 union all select n + 1 from t where n < 10) select * from t", "select unnest([1, 2, 3])", "select * from few where id in (select customer from visits)", "select * from few f where v = (select max(name) from people p where p.id = f.id)",
+            "select * from few a, few b where a.id < b.id limit 3", "select * from few asof join people on few.id >= people.id", "values (1), (2)", "select distinct day from visits limit 3 offset 2", "select * from few union select * from few", "summarize few", "select 1 where false", "select * from people using sample 10 rows",
+            "update few set v = 'y' where id = 1", "delete from few where id = 1", "insert into few values (-1, 'x')"] {
+            for measure in [false, true] {
+                let (p, why) = duck_plan(s, bloodql.explain.mode(.DuckDb, 0, true), ["${bloodql.explain.before(sql, .DuckDb, measure)}$sql"])
+                if std.text.starts_with(sql, "values") && measure { if why != "DuckDB cannot measure this statement. Explain shows its plan." { wrong = "$wrong\nvalues $why" }; continue }
+                let .Some(found) = p else { wrong = "$wrong\n$sql: $why"; continue }
+                for step in found.steps { if bloodql.explain.what_is(.DuckDb, step) == "" { wrong = "$wrong\n$sql: nothing about ${step.name}" } }
+                if found.measured != (measure && !std.text.contains(sql, "few set") && !std.text.starts_with(sql, "delete") && !std.text.starts_with(sql, "insert")) { wrong = "$wrong\n$sql measured" }
+            }
+        }
+        if duck_one(s, "select count(*) from few") != "5000" { wrong = "$wrong\na change ran" }
+        let sql = "select * from visits where customer = 5"
+        let (p, why) = duck_plan(s, .Read, ["${bloodql.explain.before(sql, .DuckDb, true)}$sql"])
+        let .Some(slow) = p else { assert why == ""; return }
+        let tips = bloodql.explain.findings(.DuckDb, slow, sql)
+        if tips.len() != 1 || tips[0].sql != "create index visits_customer on visits (customer)" { wrong = "$wrong\n${tips.len()} tips ${if tips.len() > 0 { tips[0].sql.clone() } else { "" }}" } else {
+            let (with, no) = duck_plan(s, .Trial, trial_of(.DuckDb, tips[0].sql, sql))
+            let .Some(fast) = with else { assert no == ""; return }
+            if fast.steps[0].name != "Index scan" || bloodql.explain.findings(.DuckDb, fast, sql).len() != 0 { wrong = "$wrong\ntried ${fast.steps[0].name}" }
+            if duck_one(s, "select count(*) from duckdb_indexes() where index_name = 'visits_customer'") != "0" { wrong = "$wrong\nkept" }
+        }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

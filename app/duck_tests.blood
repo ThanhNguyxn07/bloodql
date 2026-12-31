@@ -1,0 +1,409 @@
+namespace bloodql
+
+// DuckDB files, with the engine that `bin/lab` put into build/lab/duckdb. No server is needed.
+
+priv fn duck_open(name: str) -> (str, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    bloodql.db.Engines.duck_home("build/lab/duckdb")
+    let path = "build/lab/duck-$name-${std.sys.Clock.wall().ns}.duckdb"
+    std.sys.Fs.write_atomic(path, "") catch { _ => () }
+    (path.clone(), duck_again(path))
+}
+
+priv fn duck_again(path: str) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(15, path, "", "", "", "")
+}
+
+priv fn duck_say(session: u64, mode: bloodql.db.Mode, work: bloodql.db.Statement) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 1, mode, 100, [work.clone()])
+    let done = bloodql.db.wait_for(session, 1, 20000)
+    let out = if done.status != .Ok { "failed ${done.failure.message} @${done.failure.position}" }
+        else if done.columns.len() == 0 { "changed ${done.affected}" }
+        else {
+            let text = "${done.rows}"
+            for r in 0..done.rows { for c in 0..done.columns.len() { text = "$text${if c == 0 { "; " } else { " " }}${bloodql.db.cell(done.handle, r, c) ?? "NULL"}" } }
+            text
+        }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn duck_sql(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } { duck_say(session, mode, bloodql.db.Statement.of(sql)) }
+
+@tag("lab")
+test "DUCK-01 a DuckDB file is read, changed all or nothing, and mistakes say where they are" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("one")
+        let wrong = ""
+        for (mode, sql, says) in [
+            (bloodql.db.Mode.Plain, "create table orders (id integer primary key, note varchar, total decimal(10,2))", "changed 0"),
+            (.Whole, "insert into orders values (1, 'a note that is longer than twelve bytes', 9.50), (2, null, 3)", "changed 2"),
+            (.Read, "select id, note, total, id > 1, [1, 2] from orders order by id", "2; 1 a note that is longer than twelve bytes 9.50 false [1, 2]; 2 NULL 3.00 true [1, 2]"),
+            (.Read, "from orders select count(*)", "1; 2"),
+            (.Read, "-- nothing here", "changed 0"),
+            (.Read, "delete from orders", "only"),
+            (.Read, "commit; delete from orders", "failed Only one statement can run here. @0"),
+            (.Read, "copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "explain analyze copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "explain (analyze, format json) copy orders to 'build/lab/duck-out.csv'", "only"),
+            (.Read, "export database 'build/lab/duck-out'", "only"),
+            (.Read, "attach 'build/lab/duck-out.duckdb' as other", "only"),
+            (.Read, "set threads = 1", "only"),
+            (.Read, "select * from enable_logging('QueryLog', storage := 'file')", "only"),
+            (.Read, "select * from \"force_checkpoint\"()", "only"),
+            (.Read, "pragma force_checkpoint", "only"),
+            (.Read, "select name from pragma_table_info('orders')", "3; id; note; total"),
+            (.Trial, "delete from orders", "changed 2"),
+            (.Hand, "delete from orders where id = 2", "changed 1"),
+            (.Hand, "select count(*) from orders", "1; 1"),
+            (.Hand, "rollback", "changed 0"),
+            (.Read, "select count(*) from orders", "1; 2"),
+            (.Plain, "insert into orders (id) values (7) returning id", "1; 7"),
+        ] {
+            let got = duck_sql(s, mode, sql)
+            let meant = if says == "only" { "failed Only reading is allowed here, and this can change something or reach files, programs or other servers. @0" } else { says }
+            if got != meant { wrong = "$wrong\n$sql\n   $got" }
+        }
+        // Where a mistake stands comes from the sign that DuckDB draws below the line.
+        let slip = duck_sql(s, .Read, "select id,\n  nme from orders")
+        if !std.text.starts_with(slip, "failed Referenced column \"nme\" not found") || !std.text.ends_with(slip, "@14") { wrong = "$wrong\n$slip" }
+        let ask = bloodql.db.Statement { sql: "select total from orders where id = ? and note is not distinct from ?", values: [.Some("2"), .None] }
+        if duck_say(s, .Read, ask) != "1; 3.00" { wrong = "$wrong\n${duck_say(s, .Read, ask)}" }
+        let one = bloodql.db.Statement { sql: "update orders set note = ? where id = ?", values: [.Some("x"), .Some("99")], expected: .Some(1) }
+        if !std.text.starts_with(duck_say(s, .Whole, one), "failed This would have changed 0 rows instead of 1") { wrong = "$wrong\nexpected" }
+        bloodql.db.Engines.close(s)
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-02 a file is only held while somebody here works on it, and two tabs share it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (path, one) = duck_open("two")
+        let two = duck_again(path)
+        assert duck_sql(one, .Plain, "create table t as select 1 as a") == "changed 1"
+        // The second one reads what the first one wrote, and the other way round.
+        assert duck_sql(two, .Read, "select a from t") == "1; 1"
+        assert duck_sql(two, .Plain, "insert into t values (2)") == "changed 1"
+        assert duck_sql(one, .Read, "select sum(a) from t") == "1; 3"
+        // An open transaction keeps the file, and everybody here still reads what is really in it.
+        assert duck_sql(one, .Hand, "insert into t values (3)") == "changed 1"
+        assert duck_sql(two, .Read, "select sum(a) from t") == "1; 3"
+        assert duck_sql(one, .Hand, "commit") == "changed 0"
+        assert duck_sql(two, .Read, "select sum(a) from t") == "1; 6"
+        // A temporary table stays with its tab.
+        assert duck_sql(one, .Plain, "create temp table mine as select 5 as b") == "changed 1"
+        std.sys.Clock.sleep(std.time.millis(4000))
+        assert duck_sql(one, .Read, "select b from mine") == "1; 5"
+        bloodql.db.Engines.close(one)
+        bloodql.db.Engines.close(two)
+    }
+}
+
+/// A schema with one of everything, and a second file that is attached.
+const DUCK_EVERYTHING: str = r#"
+create type mood as enum ('Sad', 'it''s ok', 'happy');
+create type point as struct(x double, "Big Y" double);
+create sequence invoice_no start 100 increment 5 maxvalue 1000 cycle;
+create table makers(id integer primary key, name varchar not null unique, country varchar default 'RS');
+create table coffees(id bigint default nextval('invoice_no') primary key, maker integer references makers(id), name varchar not null, price decimal(8,2) check (price > 0), tags varchar[], how mood, spot point, half decimal(9,3) generated always as (price / 2) virtual);
+create table lines(a integer, b integer, note varchar, primary key(b, a));
+create table parts(x integer, y integer, foreign key (x, y) references lines(b, a));
+create table loose(code varchar not null, other integer not null, word varchar, unique(code, other));
+create table bare(n integer, t varchar);
+create index coffees_name on coffees(name);
+create index coffees_name_too on coffees(name);
+create unique index coffees_low on coffees(lower(name), maker);
+create index makers_again on makers(name);
+comment on table coffees is 'What we roast, it''s good';
+comment on column coffees.price is 'In euro';
+create view cheap as select * from coffees where price < 10;
+create macro add_tax(x, rate := 0.2) as x * (1 + rate);
+create macro cheap_of(m) as table select * from coffees where maker = m;
+create schema stock;
+create schema stock.cold;
+create schema "Odd.""one";
+create table stock.cold.ice(id integer primary key);
+create table stock.boxes(id integer primary key, size integer);
+create table stock.moves(box integer references stock.boxes(id));
+create table "Odd.""one"."My ""table"(id integer primary key, "a b" integer);
+create trigger seen after insert on makers referencing new table as n for each statement insert into lines select id, id, name from n
+"#
+
+@tag("lab")
+test "DUCK-04 everything in a DuckDB file is listed, and says what it is" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("everything")
+        let (other, o) = duck_open("attached")
+        let wrong = ""
+        if duck_sql(o, .Plain, "create table old(id integer primary key, v varchar)") != "changed 0" { wrong.push("the other file\n") }
+        bloodql.db.Engines.close(o)
+        for one in bloodql.editor.statements(DUCK_EVERYTHING, .DuckDb) { let said = duck_sql(s, .Plain, DUCK_EVERYTHING[one.from..one.to].clone()); if said != "changed 0" { wrong.push("${DUCK_EVERYTHING[one.from..one.to]} gives $said\n") } }
+        let attached = duck_sql(s, .Plain, "attach '$other' as \"old.file\"")
+        if attached != "changed 0" { wrong.push("attach gives $attached\n") }
+        assert bloodql.db.run(s, 1, .Read, 1000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.DuckDb))])
+        let done = bloodql.db.wait_for(s, 1, 20000)
+        if done.failure.message != "" { wrong.push("${done.failure.message}\n") }
+        let has = bloodql.catalog.contents(done.handle, done.rows)
+        bloodql.db.Engines.free(done.handle)
+        if std.text.join(has.schemas, " | ") != "main | \"Odd.\"\"one\" | stock | stock.cold | \"old.file\".main" { wrong.push("schemas ${std.text.join(has.schemas, " | ")}\n") }
+        let list = ""
+        for one in has.objects { if one.kind != "extension" { list.push("${one.schema}/${one.kind} ${one.name}${if one.detail == "" { "" } else { " ${one.detail}" }}; ") } }
+        let wants = "main/table bare; main/table coffees; main/table lines; main/table loose; main/table makers; main/table parts; main/view cheap; main/macro add_tax (x, rate); main/table macro cheap_of (m); main/sequence invoice_no; main/enum mood enum; main/type point struct; \"Odd.\"\"one\"/table My \"table; stock/table boxes; stock/table moves; stock.cold/table ice; \"old.file\".main/table old; /attached database old.file duckdb; "
+        if list != wants { wrong.push("list\n  $list\n  $wants\n") }
+        // Every one of them can be asked about, and whatever has rows can be read by the path it is given.
+        for one in has.objects {
+            assert bloodql.db.run(s, 2, .Read, 1000, [bloodql.catalog.inside_statement(.DuckDb, one, .Own)])
+            let inside = bloodql.db.wait_for(s, 2, 20000)
+            let facts = bloodql.catalog.facts(inside.handle, inside.rows)
+            let script = ""
+            let all = ""
+            for f in facts { if f.section == "Definition" { script = f.value.clone() } else { all.push("${f.section}/${f.name}/${f.kind}/${f.detail}/${f.value}/${f.note}\n") } }
+            if inside.failure.message != "" || facts.len() == 0 { wrong.push("${one.kind} ${one.name} says ${inside.failure.message}\n") }
+            bloodql.db.Engines.free(inside.handle)
+            if bloodql.catalog.script_statement(.DuckDb, one) is .Some(more) { let said = duck_say(s, .Read, more); if one.name == "point" && said != "1; create type point as STRUCT(x DOUBLE, \"Big Y\" DOUBLE)" { wrong.push("point $said\n") } }
+            if one.form != .Other { let read = duck_sql(s, .Read, "select count(*) from ${one.path(.DuckDb)}"); if read != "1; 0" { wrong.push("${one.path(.DuckDb)} gives $read\n") } }
+            for (name, wanted, text) in [
+                ("coffees", "Columns/price/decimal(8,2)///In euro", all.clone()), ("coffees", "Columns/how/enum('Sad', 'it''s ok', 'happy')///", all.clone()), ("coffees", "Columns/spot/struct(x double, \"Big Y\" double)///", all.clone()),
+                ("coffees", "/computed/", all.clone()), ("coffees", "foreign key//(maker) references makers(id)/", all.clone()), ("coffees", "Suggestions/coffees_name_too/not needed//Does the same as coffees_name, which can do its work./", all.clone()),
+                ("makers", "Suggestions/makers_again/not needed//Does the same as makers_name_key, which can do its work./", all.clone()), ("makers", "Triggers/seen/after insert//", all.clone()), ("coffees", "comment on column coffees.\"price\" is 'In euro';", script.clone()),
+                ("coffees", "comment on table coffees is 'What we roast, it''s good';", script.clone()), ("coffees", "CREATE UNIQUE INDEX coffees_low", script.clone()), ("makers", "CREATE TRIGGER seen", script.clone()),
+                ("mood", "create type mood as enum ('Sad', 'it''s ok', 'happy');", script.clone()), ("mood", "Values/it's ok/", all.clone()), ("add_tax", "create macro add_tax(x, rate) as (x * (1 + rate));", script.clone()), ("cheap_of", "as table SELECT * FROM coffees", script.clone()),
+                ("invoice_no", "Storage/Step///5/", all.clone()), ("invoice_no", "CREATE SEQUENCE", script.clone()), ("old.file", "Storage/Kind///duckdb/", all.clone())] {
+                if one.name == name && !std.text.contains(text, wanted) { wrong.push("$name misses $wanted in\n$text\n") }
+            }
+        }
+        // The columns, with what tells a row apart and where the links go.
+        for (schema, name, says) in [
+            ("main", "coffees", "id bigint key given; maker integer null > main.makers.id; name varchar; price decimal(8,2) null; tags varchar[] null; how enum('Sad', 'it''s ok', 'happy') null; spot struct(x double, \"Big Y\" double) null; half decimal(9,3) null made; "),
+            ("main", "loose", "code varchar one; other integer one; word varchar null; "), ("main", "bare", "n integer null; t varchar null; "),
+            ("main", "parts", "x integer null > main.lines.b with 2; y integer null > main.lines.a with 2; "), ("\"Odd.\"\"one\"", "My \"table", "id integer key; a b integer null; "),
+            ("stock", "moves", "box integer null > stock.boxes.id; "), ("\"old.file\".main", "old", "id integer key; v varchar null; ")] {
+            let t = bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), kind: "table" }
+            assert bloodql.db.run(s, 3, .Read, 1000, [bloodql.catalog.fields_statement(.DuckDb, t)])
+            let columns = bloodql.db.wait_for(s, 3, 20000)
+            let said = ""
+            for f in bloodql.catalog.fields(columns.handle, columns.rows) {
+                said.push("${f.name} ${f.kind}${if f.primary { " key" } else { "" }}${if f.unique { " one" } else { "" }}${if f.nullable { " null" } else { "" }}${match f.filled { "d" => " given", "g" => " made", _ => "" }}")
+                if f.link != "" { said.push(" > ${f.link_schema}.${f.link}.${f.link_column}${if f.pairs.len() > 0 { " with ${f.pairs.len()}" } else { "" }}") }
+                said.push("; ")
+            }
+            bloodql.db.Engines.free(columns.handle)
+            if said != says { wrong.push("$name\n  $said ${columns.failure.message}\n  $says\n") }
+        }
+        let keys = duck_say(s, .Read, bloodql.catalog.keys_statement(.DuckDb, bloodql.catalog.Object { schema: "main", name: "lines", kind: "table" }))
+        if keys != "2; lines_b_a_pkey b; lines_b_a_pkey a" { wrong.push("keys $keys\n") }
+        assert bloodql.db.run(s, 4, .Read, 100000, [bloodql.diagram.statement(.DuckDb)])
+        let drawn = bloodql.db.wait_for(s, 4, 20000)
+        let map = bloodql.diagram.read(drawn.handle, drawn.rows)
+        if drawn.failure.message != "" { wrong.push("diagram ${drawn.failure.message}\n") }
+        bloodql.db.Engines.free(drawn.handle)
+        if map.nodes.len() != 12 || map.links.len() != 4 { wrong.push("the diagram has ${map.nodes.len()} tables and ${map.links.len()} links\n") }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+/// The script of a table, the way its page shows it.
+priv fn duck_script(session: u64, table: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let one = bloodql.catalog.Object { schema: "main", name: table.clone(), kind: "table", form: .Table }
+    assert bloodql.db.run(session, 1, .Read, 1000, [bloodql.catalog.inside_statement(.DuckDb, one, .Own)])
+    let done = bloodql.db.wait_for(session, 1, 20000)
+    let out = ""
+    for f in bloodql.catalog.facts(done.handle, done.rows) { if f.section == "Definition" { out = f.value.clone() } }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+@tag("lab")
+test "DUCK-06 a table of DuckDB takes every change, also with an index, a trigger or a rule in the way" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("changes")
+        let wrong = ""
+        for sql in [
+            "create table seen(id integer, what varchar)", "create table far(id integer primary key)", "insert into far values (1), (2), (3)",
+            "create table t(id integer primary key, \"a b\" varchar, c varchar default 'x', d integer not null, e integer check (e > 0), f varchar unique, g integer generated always as (d * 2) virtual, up integer, foreign key (up) references far(id), check (d < 100))",
+            "insert into t(id, \"a b\", d, e, f) values (1, '5', 1, 1, 'one'), (2, '6', 2, 2, 'two')", "update t set up = 1 where id = 2",
+            "create index by_c on t(c, \"a b\")", "create trigger tell after insert on t referencing new table as n for each statement insert into seen select id, c from n", "comment on column t.d is 'a day'",
+        ] { let said = duck_sql(s, .Plain, sql); if std.text.starts_with(said, "failed") { wrong.push("$sql gives $said\n") } }
+        let steps: Vec<(str, Vec<bloodql.changes.Change>)> = []
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Kind, name: "a b", to: "integer" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .NameColumn, name: "a b", to: "num" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Default, name: "c", to: "'new'" })
+            steps.push(("another type, a new name and a default", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Required, name: "num", on: true })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .Required, name: "d" })
+            steps.push(("a column that must be filled and one that may be empty", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropRule, name: "t_check", before: "check ((e > 0))" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddRule, name: "small", kind: "check", to: "id < 1000" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddRule, name: "there", kind: "foreign key", columns: ["id"], to: "far(id)" })
+            steps.push(("a rule that goes and two that come", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropColumn, name: "f" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddColumn, name: "h", kind: "integer", default: "7", on: true, to: "It's new" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .AddIndex, name: "by_h", columns: ["h"] })
+            steps.push(("a column that goes, a new one and a new index on it", move list))
+        }
+        {
+            let list: Vec<bloodql.changes.Change> = []
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropIndex, name: "by_c" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .DropTrigger, name: "tell" })
+            list.push(bloodql.changes.Change { connection: "x", table: "t", what: .NameTable, to: "New t" })
+            steps.push(("the index and the trigger go, the table gets a name", move list))
+        }
+        for (name, list) in steps {
+            let script = duck_script(s, "t")
+            let all: Vec<bloodql.changes.Change> = []
+            for one in list { let c = one.clone(); c.script = script.clone(); all.push(move c) }
+            let p = bloodql.changes.plan(all, .DuckDb)
+            if p.problem != "" { wrong.push("$name: ${p.problem}\n"); continue }
+            assert bloodql.db.run(s, 1, p.mode, 0, p.work)
+            let done = bloodql.db.wait_for(s, 1, 20000)
+            if done.status != .Ok { wrong.push("$name: ${done.failure.message}\n"); for w in p.work { wrong.push("    ${w.sql}\n") } }
+            bloodql.db.Engines.free(done.handle)
+        }
+        let want = r#"CREATE TABLE "New t" (
+    id INTEGER PRIMARY KEY,
+    num INTEGER NOT NULL,
+    c VARCHAR DEFAULT('new'),
+    d INTEGER,
+    e INTEGER,
+    g INTEGER GENERATED ALWAYS AS((d * 2)),
+    up INTEGER,
+    h INTEGER DEFAULT(7) NOT NULL,
+    FOREIGN KEY (up) REFERENCES far(id),
+    CHECK((d < 100)),
+    CHECK((id < 1000)),
+    FOREIGN KEY (id) REFERENCES far(id)
+);
+
+CREATE INDEX by_h ON "New t"(h);
+
+comment on column "New t"."d" is 'a day';
+comment on column "New t"."h" is 'It''s new';"#
+        let end = duck_script(s, "New t")
+        if end != want { wrong.push("in the end\n$end") }
+        let rows = duck_sql(s, .Read, "from \"New t\" order by id")
+        if rows != "2; 1 5 x 1 1 2 NULL 7; 2 6 x 2 2 4 1 7" { wrong.push("$rows\n") }
+        // The table that was linked to still knows who links to it, under the name it has now.
+        for (sql, says) in [("delete from far where id = 1", "still link"), ("delete from far where id = 3", "changed 1"), ("drop table \"New t\"", "changed 0"), ("delete from far where id = 1", "changed 1"), ("drop table far", "changed 0")] { let said = duck_sql(s, .Plain, sql); if !std.text.contains(said, says) { wrong.push("$sql gives $said\n") } }
+        let own = bloodql.changes.Change { connection: "x", table: "tree", what: .NameTable, to: "trees", script: "CREATE TABLE tree(id INTEGER PRIMARY KEY, up INTEGER, FOREIGN KEY (up) REFERENCES tree(id));" }
+        if !std.text.starts_with(bloodql.changes.plan([own], .DuckDb).problem, "tree links to itself") { wrong.push("a table that links to itself\n") }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-10 what BloodQL offers for DuckDB is really there, and what it writes is understood" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("words")
+        let wrong = ""
+        let list = ""
+        // These are part of the language, so it does not list them.
+        for name in std.text.split(bloodql.complete.duck_functions(), " ") { if !std.text.contains(" coalesce cast try_cast extract ", " $name ") { list.push("${if list == "" { "" } else { ", " }}'$name'") } }
+        let lost = duck_sql(s, .Read, "select string_agg(n, ' ') from unnest([$list]) t(n) where n not in (select function_name from duckdb_functions())")
+        if lost != "1; NULL" { wrong.push("no function $lost\n") }
+        // Every word of its own list as the name of a column, written the way the app writes it.
+        assert bloodql.db.run(s, 1, .Read, 5000, [bloodql.db.Statement.of("select distinct keyword_name from duckdb_keywords()")])
+        let done = bloodql.db.wait_for(s, 1, 20000)
+        let words: Vec<str> = []
+        for r in 0..done.rows { words.push(bloodql.db.cell(done.handle, r, 0) ?? "") }
+        bloodql.db.Engines.free(done.handle)
+        if words.len() < 400 { wrong.push("only ${words.len()} words\n") }
+        let names = ""
+        let values = ""
+        for word in words { let own = bloodql.catalog.easy_name(.DuckDb, word); names.push("${if names == "" { "" } else { ", " }}$own"); values.push("${if values == "" { "" } else { ", " }}1 as $own") }
+        let read = duck_sql(s, .Read, "select count(*) from (select $names from (select $values) x order by $names)")
+        if read != "1; 1" { wrong.push("names $read\n") }
+        // Every type and default that is offered for a new table.
+        let made = "create table offered ("
+        let n = 0u64
+        for kind in bloodql.intake.types(.DuckDb) { n += 1; made.push("${if n == 1 { "" } else { ", " }}c$n $kind") }
+        let said = duck_sql(s, .Plain, "$made)")
+        if said != "changed 0" { wrong.push("types $said\n") }
+        for (value, says) in [("5.12345", "5.12345"), ("-7", "-7"), ("1e3", "1000.0"), ("0.1234567890123456789012345678901234567", "0.1234567890123456789012345678901234567")] {
+            let got = duck_say(s, .Read, bloodql.db.Statement { sql: "select ${if says == "-7" { "$$1::bigint" } else if value == "1e3" { "$$1::double" } else { "$$1::decimal(38, ${value.len() - 2})" }}", values: [.Some(value.clone())] })
+            if got != "1; $says" { wrong.push("$value became $got\n") }
+        }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-18 an agent sees every list of a file, and nothing outside of it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (path, own) = duck_open("agent")
+        assert duck_sql(own, .Whole, "create table orders (id integer primary key, note varchar)") == "changed 0"
+        assert duck_sql(own, .Whole, "insert into orders values (1, 'one')") == "changed 1"
+        let (more, other) = duck_open("agent-more")
+        assert duck_sql(other, .Whole, "create table prices (id integer, price integer)") == "changed 0"
+        bloodql.db.Engines.close(other)
+        let s = duck_again(path)
+        bloodql.db.Engines.hide(s, 4, "")
+        // A person attached another file to this connection, so the agent has that one as well.
+        let begins = [bloodql.db.Statement.of("attach '$more' as more (read_only)"), bloodql.db.Statement.of("set threads = 2")]
+        bloodql.db.Engines.begin_with(s, 0, 2, bloodql.db.pack(begins))
+        let second = duck_again(path)
+        bloodql.db.Engines.hide(second, 4, "")
+        bloodql.db.Engines.begin_with(second, 0, 2, bloodql.db.pack(begins))
+        let wrong = ""
+        for one in [s, second] { if duck_sql(one, .Read, "select count(*) from more.prices") != "1; 0" { wrong.push("The attached file is not there\n") } }
+        bloodql.db.Engines.close(second)
+        let lists = duck_say(s, .Read, bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.DuckDb)))
+        if std.text.starts_with(lists, "failed") || !std.text.contains(lists, "orders") { wrong.push("The list says $lists\n") }
+        for kind in ["table", "extension", "secret", "schema"] {
+            let page = duck_say(s, .Read, bloodql.catalog.inside_statement(.DuckDb, bloodql.catalog.Object { schema: "main", name: "orders", kind: kind.clone(), form: .Table, section: "" }, .Own))
+            if std.text.starts_with(page, "failed") { wrong.push("The page of a $kind says $page\n") }
+        }
+        for sql in ["select count(*) from read_text('/etc/passwd')", "from '/etc/passwd'", "select * from glob('/etc/*')", "select * from read_csv('/etc/passwd')", "select * from read_blob('$path')", "select * from read_text('$more')", "select * from sniff_csv('$path')", "from '$path'", "select * from read_duckdb('$path')",
+            "copy orders to 'build/lab/duck-out.csv'", "attach 'build/lab/duck-out.duckdb' as other", "install httpfs", "load httpfs", "load '/tmp/x.duckdb_extension'",
+            "set enable_external_access = true", "reset enable_external_access", "set allowed_directories = ['/']", "set secret_directory = '/tmp'", "export database 'build/lab/duck-out'",
+            "create secret s (type s3, key_id 'a', secret 'b')", "select getenv('HOME')", "pragma enable_profiling", "select * from pragma_database_list()"] {
+            let said = duck_sql(s, .Read, sql)
+            if !std.text.starts_with(said, "failed") && sql != "select * from pragma_database_list()" { wrong.push("$sql went through with $said\n") }
+        }
+        if duck_sql(s, .Read, "select note from orders") != "1; one" { wrong.push("The file is not read any more after all that\n") }
+        if std.sys.Fs.exists("build/lab/duck-out.csv") catch { _ => true } { wrong.push("A file was written\n") }
+        bloodql.db.Engines.close(s)
+        bloodql.db.Engines.close(own)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-31 a long query stops when it is told to, and the next one runs" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_open("stop")
+        let wrong = ""
+        for (mode, sql) in [(bloodql.db.Mode.Read, "select count(*) from range(100000000000) a where a.range % 7 = 3"), (.Plain, "create table big as select range as a, md5(range::varchar) as b from range(100000000000)"), (.Read, "select a.range from range(1000000) a, range(1000000) b order by hash(a.range, b.range) limit 5")] {
+            assert bloodql.db.run(s, 7, mode, 100, [bloodql.db.Statement.of(sql)])
+            std.sys.Clock.sleep(std.time.millis(400))
+            let from = std.sys.Clock.now()
+            bloodql.db.Engines.cancel(s, 7)
+            let done = bloodql.db.wait_for(s, 7, 20000)
+            let took = (std.sys.Clock.now() - from) / 1_000_000
+            if done.status != .Stopped || took > 1500 { wrong.push("$sql took $took ms, ${done.failure.message}\n") }
+            bloodql.db.Engines.free(done.handle)
+            let after = duck_sql(s, .Read, "select 1 + 1, (select count(*) from duckdb_tables())")
+            if after != "1; 2 0" { wrong.push("after it $after\n") }
+        }
+        if wrong != "" { std.os.print(wrong)? }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
